@@ -24,6 +24,7 @@ from .screen_context import (
     ScreenTracker,
     activity_short,
     describe_ui_change,
+    detect_form_change,
     fragment_short,
     parse_logcat_line,
 )
@@ -33,6 +34,7 @@ from .ui_hierarchy import (
     element_key,
     field_key as ui_field_key,
     input_description,
+    looks_like_hint,
 )
 from .ui_events import (
     TYPE_VIEW_CLICKED,
@@ -154,9 +156,11 @@ class Recorder:
         self._ime_buffer = ""
         self._event_known_texts: dict[str, str] = {}
         self._events_mode_text = ""
+        self._events_hint_text = ""
         self._context_lock = threading.Lock()
         self._context_seq = 0
         self._context_applied_seq = 0
+        self._hybrid_lock = threading.Lock()
 
         # --- logcat с момента начала записи ---
         self._logcat_path = self._session_dir / "logcat.txt"
@@ -275,6 +279,7 @@ class Recorder:
         self._ime_buffer = ""
         self._event_known_texts.clear()
         self._events_mode_text = ""
+        self._events_hint_text = ""
         with self._step_lock:
             self._step_pre.clear()
         with self._logcat_lock:
@@ -294,18 +299,21 @@ class Recorder:
         self._started_monotonic = time.monotonic()
         self._recording = True
         self._start_logcat()
-        if self._ui_mode == "events":
-            self._start_ui_events()
-        if self._ui_enabled and self._ui_dump is not None:
+        self._refresh_activity()
+        self._last_activity_poll = time.monotonic()
+        if self._ui_dump is not None and (
+            self._ui_enabled or self._ui_mode == "events"
+        ):
             # Первый снимок берём сразу, чтобы к первому касанию уже была
             # известна иерархия интерфейса и исходный текст полей ввода.
             initial = self._fetch_snapshot()
             if initial is not None:
                 self._tracker.update_from_ui(initial, self._display)
                 self._store_snapshot(initial)
-                self._process_snapshot_for_input(initial, time.monotonic())
-        self._refresh_activity()
-        self._last_activity_poll = time.monotonic()
+                if self._ui_enabled:
+                    self._process_snapshot_for_input(initial, time.monotonic())
+        if self._ui_mode == "events":
+            self._start_ui_events()
         self._reader = threading.Thread(target=self._read_loop, name="ath-event-reader", daemon=True)
         self._reader.start()
         if self._ui_enabled and self._ui_dump is not None:
@@ -594,6 +602,7 @@ class Recorder:
                     return
                 self._context_applied_seq = seq
             self._tracker.apply_event(event)
+            self._schedule_hybrid_refresh(0.25)
 
         timer = threading.Timer(0.5, apply_transition)
         timer.daemon = True
@@ -693,6 +702,7 @@ class Recorder:
                 self._handle_ime_click_event(event)
             return
         self._track_event_mode_button(event)
+        self._track_event_hint_text(event)
         if event.event_type in (TYPE_VIEW_CLICKED, TYPE_VIEW_LONG_CLICKED):
             self._handle_click_event(event, now)
         elif event.event_type == TYPE_VIEW_FOCUSED:
@@ -710,13 +720,157 @@ class Recorder:
         text = (event.text or event.content_desc or "").strip()
         if not text or len(text) > 40:
             return
+        if looks_like_hint(text):
+            return
         normalized = text.lower().replace(" ", "")
         if any(
             marker in normalized
             for marker in ("selectlist", "input", "другое", "other", "список", "ввод")
         ):
             with self._step_lock:
+                previous = self._events_mode_text
                 self._events_mode_text = text
+            if previous and previous != text:
+                old_mode = UiElement(mode_text=previous).field_mode
+                new_mode = UiElement(mode_text=text).field_mode
+                if old_mode != new_mode:
+                    self._append_form_change_step(
+                        f"режим поля «{old_mode}» → «{new_mode}»"
+                    )
+                    self._schedule_hybrid_refresh(0.35)
+
+    def _track_event_hint_text(self, event: UiEvent) -> None:
+        element = event.to_element()
+        if element.is_editable:
+            return
+        text = (event.text or event.content_desc or "").strip()
+        if not looks_like_hint(text):
+            return
+        with self._step_lock:
+            previous_hint = self._events_hint_text
+            self._events_hint_text = text
+            field = self._events_field
+            old_field_hint = field.hint if field is not None else ""
+            if field is not None and not field.content_desc:
+                field.hint = text
+            last = self._steps[-1] if self._steps else None
+            if (
+                last is not None
+                and last.action == "input"
+                and not last.raw_only
+                and last.element is not None
+                and not last.element.content_desc
+            ):
+                last.element.hint = text
+                last.description = input_description(last.element, last.input_text)
+        if (
+            field is not None
+            and old_field_hint
+            and previous_hint
+            and previous_hint != text
+            and old_field_hint != text
+        ):
+            self._append_form_change_step(f"подсказка поля «{text}»")
+
+    def _append_form_change_step(self, change: str) -> None:
+        if self._stop_event.is_set() or not self._recording:
+            return
+        context = self._tracker.context()
+        step = Step(
+            action="form_change",
+            description=f"Форма изменилась: {change}",
+            timestamp=now_local(),
+            screen_title=context.title,
+            activity=context.activity,
+            fragment=context.fragment,
+        )
+        with self._step_lock:
+            self._steps.append(step)
+        self._queue.put((step, self._screenshot_delay))
+
+    def _schedule_hybrid_refresh(self, delay: float = 0.4) -> None:
+        """В режиме событий кратко приостановить поток и снять иерархию UI."""
+        if (
+            self._ui_mode != "events"
+            or self._ui_dump is None
+            or not self._recording
+            or self._stop_event.is_set()
+        ):
+            return
+
+        def task() -> None:
+            if self._stop_event.wait(max(0.05, delay)):
+                return
+            if not self._recording or self._stop_event.is_set():
+                return
+            with self._hybrid_lock:
+                if not self._recording or self._stop_event.is_set():
+                    return
+                self._stop_ui_events()
+                try:
+                    snapshot = self._fetch_snapshot()
+                    if (
+                        snapshot is not None
+                        and self._recording
+                        and not self._stop_event.is_set()
+                    ):
+                        self._apply_hybrid_snapshot(snapshot)
+                finally:
+                    if self._recording and not self._stop_event.is_set():
+                        self._start_ui_events()
+
+        threading.Thread(
+            target=task,
+            name="ath-hybrid-ui",
+            daemon=True,
+        ).start()
+
+    def _apply_hybrid_snapshot(self, snapshot: UiSnapshot) -> None:
+        with self._snapshot_lock:
+            previous_entry = (
+                self._snapshot_history[-1] if self._snapshot_history else None
+            )
+        previous_context = self._tracker.context()
+        self._tracker.update_from_ui(snapshot, self._display)
+        self._store_snapshot(snapshot)
+        if previous_entry is not None:
+            _, previous_snapshot, previous_snapshot_context = previous_entry
+            if previous_snapshot_context.key == previous_context.key:
+                change = detect_form_change(previous_snapshot, snapshot)
+                if change:
+                    self._append_form_change_step(change)
+        with self._step_lock:
+            field = self._events_field
+            key = self._events_field_key
+        if field is None:
+            return
+        enriched = replace(field)
+        self._enrich_event_element_from_snapshot(enriched)
+        if enriched.hint:
+            self._events_hint_text = enriched.hint
+        with self._step_lock:
+            if self._events_field_key == key:
+                self._events_field = enriched
+            if key:
+                for step in reversed(self._steps):
+                    if step.action != "input" or step.raw_only:
+                        continue
+                    if step.input_field != key:
+                        continue
+                    if step.element is not None:
+                        self._copy_field_meta(step.element, enriched)
+                        if not step.element.hint and enriched.hint:
+                            step.element.hint = enriched.hint
+                        if not step.element.content_desc and enriched.content_desc:
+                            step.element.content_desc = enriched.content_desc
+                        if not step.element.resource_id and enriched.resource_id:
+                            step.element.resource_id = enriched.resource_id
+                        if not step.element.mode_text and enriched.mode_text:
+                            step.element.mode_text = enriched.mode_text
+                        step.description = input_description(
+                            step.element, step.input_text
+                        )
+                    break
 
     def _enrich_touch_step(self, step: Step, action: str, element: UiElement) -> None:
         if not element.label and not element.class_name:
@@ -823,21 +977,53 @@ class Recorder:
             self._queue.put((step, self._screenshot_delay))
 
     def _set_event_field(self, element: UiElement, force_new: bool = False) -> None:
-        if (
-            element.is_editable
-            and self._events_mode_text
-            and not element.mode_text
-        ):
-            element.mode_text = self._events_mode_text
-        identity = (
-            element.package,
-            element.class_name,
-            element.content_desc.lower(),
-            element.password,
-            element.mode_text,
-        )
+        self._enrich_event_element_from_snapshot(element)
         with self._step_lock:
             current = self._events_field
+            base = (
+                element.package,
+                element.class_name,
+                element.content_desc.lower(),
+                element.password,
+            )
+            current_base = (
+                (
+                    current.package,
+                    current.class_name,
+                    current.content_desc.lower(),
+                    current.password,
+                )
+                if current is not None
+                else None
+            )
+            if current is not None and current_base == base:
+                self._copy_field_meta(element, current)
+                if not element.mode_text and current.mode_text:
+                    element.mode_text = current.mode_text
+            if element.is_editable and self._events_mode_text and not element.mode_text:
+                element.mode_text = self._events_mode_text
+            if (
+                element.is_editable
+                and not element.hint
+                and not element.content_desc
+                and looks_like_hint(element.text)
+            ):
+                element.hint = element.text
+            if (
+                element.is_editable
+                and self._events_hint_text
+                and not element.hint
+                and not element.content_desc
+                and (not element.text.strip() or looks_like_hint(element.text))
+            ):
+                element.hint = self._events_hint_text
+            identity = (
+                element.package,
+                element.class_name,
+                element.content_desc.lower(),
+                element.password,
+                element.mode_text,
+            )
             current_identity = (
                 (
                     current.package,
@@ -855,10 +1041,15 @@ class Recorder:
                     f"event|{element.package}|{element.class_name}|"
                     f"{element.content_desc}|{self._events_field_seq}"
                 )
+                previous_initial = (
+                    self._events_field_initial_text
+                    if current is not None and current_base == base
+                    else ""
+                )
                 self._events_field = element
                 self._events_field_key = key
                 self._event_known_texts[key] = element.text
-                self._events_field_initial_text = element.text
+                self._events_field_initial_text = element.text or previous_initial
                 self._ime_buffer = (
                     ""
                     if self._password_text_is_hidden(element, element.text)
@@ -870,6 +1061,53 @@ class Recorder:
                 self._events_field = element
                 if not self._events_field_initial_text and element.text:
                     self._events_field_initial_text = element.text
+
+    def _enrich_event_element_from_snapshot(self, element: UiElement) -> None:
+        """Дополнить событие-элемент подсказкой/режимом из последнего снимка того же экрана."""
+        if not element.is_editable:
+            return
+        with self._snapshot_lock:
+            entry = self._snapshot_history[-1] if self._snapshot_history else None
+        if entry is None:
+            return
+        _, snapshot, snapshot_context = entry
+        if snapshot_context.key != self._tracker.context().key:
+            return
+        candidates = [item for item in snapshot.elements if item.is_editable]
+        if not candidates:
+            return
+        match = None
+        if element.content_desc:
+            match = next(
+                (
+                    item
+                    for item in candidates
+                    if item.content_desc
+                    and item.content_desc.lower() == element.content_desc.lower()
+                ),
+                None,
+            )
+        if match is None:
+            focused = [item for item in candidates if item.focused]
+            if len(focused) == 1:
+                match = focused[0]
+        if match is None:
+            same_class = [
+                item for item in candidates if item.class_name == element.class_name
+            ]
+            if len(same_class) == 1:
+                match = same_class[0]
+        if match is None:
+            return
+        if not element.hint and match.hint:
+            element.hint = match.hint
+        if not element.content_desc and match.content_desc:
+            element.content_desc = match.content_desc
+        if not element.resource_id and match.resource_id:
+            element.resource_id = match.resource_id
+        if not element.mode_text and match.mode_text:
+            element.mode_text = match.mode_text
+        element.password = element.password or match.password
 
     def _clear_event_field(self) -> None:
         with self._step_lock:
@@ -902,6 +1140,7 @@ class Recorder:
 
     def _handle_text_changed_event(self, event: UiEvent) -> None:
         element = event.to_element()
+        self._enrich_event_element_from_snapshot(element)
         if element.is_editable and self._events_mode_text and not element.mode_text:
             element.mode_text = self._events_mode_text
         with self._step_lock:
@@ -918,6 +1157,12 @@ class Recorder:
                 and (not event.is_password or field.password)
             )
             if same_field:
+                if (
+                    not field.hint
+                    and not field.content_desc
+                    and self._events_hint_text
+                ):
+                    field.hint = self._events_hint_text
                 source_hint = self._events_field_initial_text or field.text
                 if (
                     not field.hint
@@ -936,6 +1181,38 @@ class Recorder:
                 element = field
                 key = self._events_field_key
             else:
+                previous_field = field
+                previous_initial = self._events_field_initial_text
+                if (
+                    previous_field is not None
+                    and previous_field.package == element.package
+                    and previous_field.class_name == element.class_name
+                    and (
+                        not element.content_desc
+                        or not previous_field.content_desc
+                        or element.content_desc == previous_field.content_desc
+                    )
+                ):
+                    self._copy_field_meta(element, previous_field)
+                    if not element.mode_text and previous_field.mode_text:
+                        element.mode_text = previous_field.mode_text
+                if (
+                    not element.hint
+                    and not element.content_desc
+                    and self._events_hint_text
+                ):
+                    element.hint = self._events_hint_text
+                if (
+                    not element.hint
+                    and not element.content_desc
+                    and previous_initial
+                    and event.text
+                    and previous_initial != event.text
+                    and not previous_initial.startswith(event.text)
+                    and not event.text.startswith(previous_initial)
+                    and not self._password_text_is_hidden(element, previous_initial)
+                ):
+                    element.hint = previous_initial
                 self._events_field_seq += 1
                 element.text = event.text
                 key = (
@@ -944,7 +1221,9 @@ class Recorder:
                 )
                 self._events_field = element
                 self._events_field_key = key
-                self._events_field_initial_text = ""
+                self._events_field_initial_text = (
+                    "" if element.hint else previous_initial
+                )
                 self._ime_buffer = ""
                 self._event_known_texts[key] = ""
             if self._password_text_is_hidden(element, event.text):
@@ -1004,6 +1283,7 @@ class Recorder:
         self._clear_event_field()
         with self._step_lock:
             self._events_mode_text = ""
+            self._events_hint_text = ""
         class_short = event.short_class
         if class_short.lower().endswith("activity"):
             activity = (
@@ -1014,6 +1294,7 @@ class Recorder:
             self._tracker.set_activity(activity)
         if event.text:
             self._tracker.set_title(event.text)
+        self._schedule_hybrid_refresh(0.35)
         if self._activity_fetcher is not None:
             threading.Thread(
                 target=self._refresh_activity,
@@ -1471,6 +1752,13 @@ class Recorder:
                 # Касание без элемента интерфейса не несёт смысловой нагрузки —
                 # координатный шаг не записываем.
                 return None
+            if (
+                element.is_editable
+                and not element.hint
+                and not element.content_desc
+                and looks_like_hint(element.text)
+            ):
+                element.hint = element.text
             if action == "tap":
                 description = f"Тап: {describe_element(element)}"
             else:

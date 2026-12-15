@@ -10,6 +10,7 @@ from android_test_helper.screen_context import (
     ScreenTracker,
     activity_short,
     describe_ui_change,
+    detect_form_change,
     detect_new_message,
     format_context,
     fragment_short,
@@ -180,6 +181,37 @@ class ChangeDetectionTests(unittest.TestCase):
             ScreenContext(title="Вход"),
         )
         self.assertEqual(result, "появилось сообщение «Неверный пароль»")
+
+    def test_form_mode_and_hint_change(self) -> None:
+        def form_xml(button_text: str, hint: str) -> str:
+            return hierarchy(
+                '<node text="" resource-id="com.example.app:id/editTextBottomPanel" '
+                'class="android.widget.EditText" package="com.example.app" '
+                f'hint="{hint}" bounds="[20,1000][800,1100]" />'
+                f'<node text="{button_text}" '
+                'resource-id="com.example.app:id/buttonBottomPanel" '
+                'class="android.widget.Button" package="com.example.app" '
+                'bounds="[820,1000][1060,1100]" />'
+            )
+
+        pre = UiSnapshot.from_xml(form_xml("SelectList", "Выберите партию"))
+        post = UiSnapshot.from_xml(form_xml("Input", "Введите кол-во"))
+        change = detect_form_change(pre, post)
+        self.assertTrue(change.startswith("форма изменилась: режим поля"))
+        result = describe_ui_change(
+            pre,
+            post,
+            ScreenContext(title="Экран"),
+            ScreenContext(title="Экран"),
+        )
+        self.assertIn("форма изменилась", result)
+
+        same_mode = UiSnapshot.from_xml(form_xml("Input", "Введите кол-во"))
+        changed_hint = UiSnapshot.from_xml(form_xml("Input", "Введите объект хранения"))
+        self.assertEqual(
+            detect_form_change(same_mode, changed_hint),
+            "форма изменилась: подсказка поля «Введите объект хранения»",
+        )
 
 
 if __name__ == "__main__":

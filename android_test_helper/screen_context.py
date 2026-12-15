@@ -6,7 +6,7 @@ import re
 import threading
 from dataclasses import dataclass
 
-from .ui_hierarchy import UiSnapshot, detect_screen_title
+from .ui_hierarchy import UiSnapshot, detect_screen_title, looks_like_hint
 
 _COMPONENT_RE = re.compile(
     r"(?<![\w.])([A-Za-z][\w]*(?:\.[\w]+)+)/(\.[A-Za-z0-9_$.]+|[A-Za-z0-9_$.]+)"
@@ -246,6 +246,57 @@ def detect_new_message(pre: UiSnapshot | None, post: UiSnapshot | None) -> str:
     return ""
 
 
+def _field_hint(element) -> str:
+    hint = " ".join((element.hint or "").split())
+    if hint:
+        return hint
+    text = " ".join((element.text or "").split())
+    if text and looks_like_hint(text):
+        return text
+    return ""
+
+
+def detect_form_change(pre: UiSnapshot | None, post: UiSnapshot | None) -> str:
+    """Описать изменение формы: режим поля или подсказка изменились."""
+    if pre is None or post is None:
+        return ""
+    pre_fields = pre.editable_elements()
+    post_fields = post.editable_elements()
+    if not pre_fields and not post_fields:
+        return ""
+    if len(pre_fields) != len(post_fields):
+        return "форма изменилась"
+    # Сопоставляем поля по resource-id, иначе по порядку.
+    post_by_id = {
+        field.resource_id: field for field in post_fields if field.resource_id
+    }
+    for index, pre_field in enumerate(pre_fields):
+        if pre_field.resource_id and pre_field.resource_id in post_by_id:
+            post_field = post_by_id[pre_field.resource_id]
+        elif index < len(post_fields):
+            post_field = post_fields[index]
+        else:
+            continue
+        old_mode = pre_field.field_mode
+        new_mode = post_field.field_mode
+        if old_mode != new_mode:
+            return f"форма изменилась: режим поля «{old_mode}» → «{new_mode}»"
+        old_hint = _field_hint(pre_field)
+        new_hint = _field_hint(post_field)
+        if old_hint != new_hint:
+            value_typed = bool((post_field.text or "").strip()) and not new_hint
+            if value_typed:
+                continue
+            if new_hint:
+                return f"форма изменилась: подсказка поля «{new_hint}»"
+            return "форма изменилась: подсказка поля убрана"
+        old_input = pre_field.input_mode
+        new_input = post_field.input_mode
+        if old_input != new_input:
+            return f"форма изменилась: режим поля «{old_input}» → «{new_input}»"
+    return ""
+
+
 def describe_ui_change(
     pre_snapshot: UiSnapshot | None,
     post_snapshot: UiSnapshot | None,
@@ -261,6 +312,9 @@ def describe_ui_change(
         return f"открылся фрагмент «{fragment_short(post_context.fragment)}»"
     if post_context.activity and post_context.activity != pre_context.activity:
         return f"открылась активность «{activity_short(post_context.activity)}»"
+    form_change = detect_form_change(pre_snapshot, post_snapshot)
+    if form_change:
+        return form_change
     message = detect_new_message(pre_snapshot, post_snapshot)
     if message:
         return f"появилось сообщение «{message}»"

@@ -106,7 +106,7 @@ def _element_from_attrs(attrs: dict[str, str]) -> UiElement | None:
         text=attrs.get("text", "") or "",
         resource_id=attrs.get("resource-id", "") or "",
         content_desc=attrs.get("content-desc", "") or "",
-        hint=attrs.get("hint", "") or "",
+        hint=attrs.get("hint", "") or attrs.get("hintText", "") or "",
         bounds=bounds,
         clickable=_truthy(attrs, "clickable"),
         long_clickable=_truthy(attrs, "long-clickable"),
@@ -283,6 +283,29 @@ def element_kind(element: UiElement) -> str:
 
 def _clean(value: str) -> str:
     return " ".join((value or "").split())
+
+
+_HINT_PREFIXES = (
+    "введите",
+    "введи",
+    "выберите",
+    "выбери",
+    "укажите",
+    "заполните",
+    "enter ",
+    "select ",
+    "choose ",
+    "input ",
+    "scan ",
+)
+
+
+def looks_like_hint(text: str) -> bool:
+    """Похож ли текст на подсказку/placeholder поля ввода."""
+    value = _clean(text).lower()
+    if not value or len(value) > 100:
+        return False
+    return any(value.startswith(prefix) for prefix in _HINT_PREFIXES)
 
 
 def describe_element(element: UiElement) -> str:

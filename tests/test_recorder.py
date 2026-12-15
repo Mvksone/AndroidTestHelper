@@ -218,6 +218,17 @@ class UiEventsFakeAdb(FakeAdb):
         return proc
 
 
+class HybridUiFakeAdb(UiEventsFakeAdb):
+    def __init__(self, ui_xml: str, event_lines: list[str], **kwargs) -> None:
+        super().__init__(event_lines, **kwargs)
+        self.ui_xml = ui_xml
+        self.dump_calls = 0
+
+    def dump_ui_hierarchy(self, serial: str) -> str:
+        self.dump_calls += 1
+        return self.ui_xml
+
+
 def wait_until(predicate, timeout: float = 3.0) -> bool:
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
@@ -1123,6 +1134,206 @@ class RecorderTests(unittest.TestCase):
                     humanize_step(step),
                     "В поле «Поле» (режим: список) ввел значение «EU»",
                 )
+            finally:
+                recorder.close()
+
+    def test_events_mode_preserves_hint_when_focus_event_has_empty_text(self) -> None:
+        focus_with_hint = (
+            "12-15 13:52:25.200 EventType: TYPE_VIEW_FOCUSED; EventTime: 2; "
+            "PackageName: com.example.app; [ ClassName: android.widget.EditText; "
+            "Text: [Введите кол-во]; ContentDescription: null; IsEnabled: true; "
+            "IsPassword: false; ]"
+        )
+        focus_empty = (
+            "12-15 13:52:25.250 EventType: TYPE_VIEW_FOCUSED; EventTime: 3; "
+            "PackageName: com.example.app; [ ClassName: android.widget.EditText; "
+            "Text: []; ContentDescription: null; IsEnabled: true; "
+            "IsPassword: false; ]"
+        )
+        text_event = (
+            "12-15 13:52:25.300 EventType: TYPE_VIEW_TEXT_CHANGED; EventTime: 4; "
+            "PackageName: com.example.app; [ ClassName: android.widget.EditText; "
+            "Text: [EU]; ContentDescription: null; IsEnabled: true; "
+            "IsPassword: false; ]"
+        )
+        with tempfile.TemporaryDirectory(prefix="ath_rec_") as tmp:
+            recorder = Recorder(
+                FakeAdb(),
+                "emulator-5554",
+                DISPLAY,
+                TOUCH,
+                screenshot_delay=0.01,
+                temp_root=tmp,
+                package="com.example.app",
+                ui_mode="events",
+            )
+            try:
+                for line in (focus_with_hint, focus_empty, text_event):
+                    recorder._handle_ui_event_line(line)
+                step = next(
+                    step
+                    for step in recorder.snapshot_steps()
+                    if step.action == "input"
+                )
+                self.assertEqual(step.element.hint, "Введите кол-во")
+                self.assertEqual(
+                    humanize_step(step),
+                    "В поле «Введите кол-во» ввел значение «EU»",
+                )
+            finally:
+                recorder.close()
+
+    def test_events_mode_tracks_hint_text_events(self) -> None:
+        focus_event = (
+            "12-15 13:52:25.200 EventType: TYPE_VIEW_FOCUSED; EventTime: 2; "
+            "PackageName: com.example.app; [ ClassName: android.widget.EditText; "
+            "Text: []; ContentDescription: null; IsEnabled: true; "
+            "IsPassword: false; ]"
+        )
+        hint_event = (
+            "12-15 13:52:25.250 EventType: TYPE_WINDOW_CONTENT_CHANGED; EventTime: 3; "
+            "PackageName: com.example.app; [ ClassName: android.widget.TextView; "
+            "Text: [Введите объект хранения]; ContentDescription: null; "
+            "IsEnabled: true; IsPassword: false; ]"
+        )
+        text_event = (
+            "12-15 13:52:25.300 EventType: TYPE_VIEW_TEXT_CHANGED; EventTime: 4; "
+            "PackageName: com.example.app; [ ClassName: android.widget.EditText; "
+            "Text: [EU]; ContentDescription: null; IsEnabled: true; "
+            "IsPassword: false; ]"
+        )
+        with tempfile.TemporaryDirectory(prefix="ath_rec_") as tmp:
+            recorder = Recorder(
+                FakeAdb(),
+                "emulator-5554",
+                DISPLAY,
+                TOUCH,
+                screenshot_delay=0.01,
+                temp_root=tmp,
+                package="com.example.app",
+                ui_mode="events",
+            )
+            try:
+                for line in (focus_event, hint_event, text_event):
+                    recorder._handle_ui_event_line(line)
+                step = next(
+                    step
+                    for step in recorder.snapshot_steps()
+                    if step.action == "input"
+                )
+                self.assertEqual(step.element.hint, "Введите объект хранения")
+                self.assertIn(
+                    "В поле «Введите объект хранения»",
+                    humanize_step(step),
+                )
+            finally:
+                recorder.close()
+
+    def test_events_mode_adds_form_change_step(self) -> None:
+        select_event = (
+            "12-15 13:52:25.100 EventType: TYPE_VIEW_FOCUSED; EventTime: 1; "
+            "PackageName: com.example.app; [ ClassName: android.widget.Button; "
+            "Text: [SelectList]; ContentDescription: null; IsEnabled: true; "
+            "IsPassword: false; ]"
+        )
+        input_event = (
+            "12-15 13:52:26.100 EventType: TYPE_VIEW_FOCUSED; EventTime: 2; "
+            "PackageName: com.example.app; [ ClassName: android.widget.Button; "
+            "Text: [Input]; ContentDescription: null; IsEnabled: true; "
+            "IsPassword: false; ]"
+        )
+        with tempfile.TemporaryDirectory(prefix="ath_rec_") as tmp:
+            recorder = Recorder(
+                FakeAdb(),
+                "emulator-5554",
+                DISPLAY,
+                TOUCH,
+                screenshot_delay=0.01,
+                temp_root=tmp,
+                package="com.example.app",
+                ui_mode="events",
+            )
+            recorder._recording = True
+            try:
+                recorder._handle_ui_event_line(select_event)
+                self.assertFalse(
+                    any(
+                        step.action == "form_change"
+                        for step in recorder.snapshot_steps()
+                    )
+                )
+                recorder._handle_ui_event_line(input_event)
+                step = next(
+                    step
+                    for step in recorder.snapshot_steps()
+                    if step.action == "form_change"
+                )
+                self.assertEqual(
+                    step.description,
+                    "Форма изменилась: режим поля «список» → «ввод»",
+                )
+            finally:
+                recorder.close()
+
+    def test_events_mode_uses_initial_hierarchy_for_hints_and_mode(self) -> None:
+        ui_xml = hierarchy_xml(
+            '<node index="1" text="Форма" resource-id="com.example.app:id/title" '
+            'class="android.widget.TextView" package="com.example.app" '
+            'bounds="[40,100][900,180]" />'
+            '<node index="2" text="" resource-id="com.example.app:id/editTextBottomPanel" '
+            'class="android.widget.EditText" package="com.example.app" '
+            'hint="Введите кол-во" bounds="[20,1000][800,1100]" />'
+            '<node index="3" text="SelectList" '
+            'resource-id="com.example.app:id/buttonBottomPanel" '
+            'class="android.widget.Button" package="com.example.app" '
+            'bounds="[820,1000][1060,1100]" />'
+        )
+        focus_event = (
+            "12-15 13:52:25.200 EventType: TYPE_VIEW_FOCUSED; EventTime: 2; "
+            "PackageName: com.example.app; [ ClassName: android.widget.EditText; "
+            "Text: []; ContentDescription: null; IsEnabled: true; "
+            "IsPassword: false; ]"
+        )
+        text_event = (
+            "12-15 13:52:25.300 EventType: TYPE_VIEW_TEXT_CHANGED; EventTime: 3; "
+            "PackageName: com.example.app; [ ClassName: android.widget.EditText; "
+            "Text: [EU]; ContentDescription: null; IsEnabled: true; "
+            "IsPassword: false; ]"
+        )
+        with tempfile.TemporaryDirectory(prefix="ath_rec_") as tmp:
+            adb = HybridUiFakeAdb(ui_xml, [focus_event, text_event], lines=[])
+            recorder = Recorder(
+                adb,
+                "emulator-5554",
+                DISPLAY,
+                TOUCH,
+                screenshot_delay=0.01,
+                temp_root=tmp,
+                package="com.example.app",
+                ui_mode="events",
+            )
+            try:
+                recorder.start()
+                self.assertTrue(
+                    wait_until(
+                        lambda: any(
+                            step.action == "input" and step.input_text == "EU"
+                            for step in recorder.snapshot_steps()
+                        )
+                    )
+                )
+                step = next(
+                    step
+                    for step in recorder.snapshot_steps()
+                    if step.action == "input"
+                )
+                self.assertEqual(step.element.hint, "Введите кол-во")
+                self.assertEqual(step.element.mode_text, "SelectList")
+                self.assertEqual(
+                    humanize_step(step),
+                    "В поле «Введите кол-во» (режим: список) ввел значение «EU»",
+                )
+                self.assertGreaterEqual(adb.dump_calls, 1)
             finally:
                 recorder.close()
 
