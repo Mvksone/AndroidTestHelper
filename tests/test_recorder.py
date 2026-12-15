@@ -1033,6 +1033,53 @@ class RecorderTests(unittest.TestCase):
             finally:
                 recorder.close()
 
+    def test_input_merges_across_long_pause_and_key_change(self) -> None:
+        element = UiElement(
+            package="com.example.app",
+            class_name="android.widget.EditText",
+            bounds=(0, 0, 100, 100),
+            clickable=True,
+        )
+        with tempfile.TemporaryDirectory(prefix="ath_rec_") as tmp:
+            recorder = Recorder(
+                FakeAdb(),
+                "emulator-5554",
+                DISPLAY,
+                TOUCH,
+                screenshot_delay=0.01,
+                temp_root=tmp,
+                package="com.example.app",
+                ui_mode="events",
+            )
+            try:
+                from datetime import timedelta
+                from android_test_helper.models import now_local
+
+                old = now_local() - timedelta(seconds=20)
+                with recorder._step_lock:
+                    recorder._steps.append(
+                        Step(
+                            "input",
+                            "Ввод",
+                            timestamp=old,
+                            element=element,
+                            input_text="Eur",
+                            input_field="event-old-key",
+                        )
+                    )
+                    recorder._steps.append(
+                        Step("tap", "Тап", element=element, raw_only=True)
+                    )
+                    recorder._record_input_locked(
+                        "Eur-000213", element, "event-new-key"
+                    )
+                steps = recorder.snapshot_steps()
+                inputs = [step for step in steps if step.action == "input"]
+                self.assertEqual(len(inputs), 1)
+                self.assertEqual(inputs[0].input_text, "Eur-000213")
+            finally:
+                recorder.close()
+
     def test_events_mode_uses_button_bottom_panel_mode(self) -> None:
         button_event = (
             "12-15 13:52:25.100 EventType: TYPE_VIEW_FOCUSED; EventTime: 1; "

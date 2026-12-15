@@ -746,7 +746,6 @@ class Recorder:
                 and field.content_desc.lower() == element.content_desc.lower()
                 and field.password == element.password
                 and field.mode_text == element.mode_text
-                and field.text == element.text
             )
             self._set_event_field(element, force_new=not same)
         else:
@@ -866,6 +865,8 @@ class Recorder:
                     else element.text
                 )
             else:
+                if current is not None and current.text:
+                    element.text = current.text
                 self._events_field = element
                 if not self._events_field_initial_text and element.text:
                     self._events_field_initial_text = element.text
@@ -1239,6 +1240,22 @@ class Recorder:
             return False
         return True
 
+    def _inputs_compatible(
+        self,
+        candidate: Step,
+        field_key: str,
+        element: UiElement | None,
+        text: str,
+    ) -> bool:
+        if self._can_merge_input(candidate, field_key):
+            return True
+        if not self._same_field_elements(candidate.element, element):
+            return False
+        old_text = candidate.input_text or ""
+        if old_text and text and (text.startswith(old_text) or old_text.startswith(text)):
+            return True
+        return False
+
     def _queue_input_screenshot_locked(self, step: Step) -> None:
         step_id = id(step)
         if step_id in self._pending_shot_ids:
@@ -1266,7 +1283,9 @@ class Recorder:
             last.raw_only = True
         merge_target: Step | None = None
         if last is not None:
-            if last.action == "input" and self._can_merge_input(last, field_key):
+            if last.action == "input" and self._inputs_compatible(
+                last, field_key, element, text
+            ):
                 merge_target = last
             elif (
                 last.action in ("tap", "long_press")
@@ -1279,23 +1298,13 @@ class Recorder:
                 for candidate in reversed(self._steps[:-1]):
                     if candidate.raw_only:
                         continue
-                    if candidate.action == "input" and self._can_merge_input(
-                        candidate, field_key
+                    if candidate.action == "input" and self._inputs_compatible(
+                        candidate,
+                        field_key,
+                        element if element is not None else last.element,
+                        text,
                     ):
-                        same_field = (
-                            not field_key
-                            or not candidate.input_field
-                            or candidate.input_field == field_key
-                        )
-                        if (
-                            not field_key
-                            and candidate.input_field
-                        ):
-                            same_field = (
-                                ui_field_key(last.element) == candidate.input_field
-                            )
-                        if same_field:
-                            merge_target = candidate
+                        merge_target = candidate
                     break
         if merge_target is not None:
             if element is not None:
@@ -1390,20 +1399,23 @@ class Recorder:
             if candidate.raw_only:
                 continue
             if candidate.action == "input":
-                if not (
-                    (candidate.input_text or "")
-                    and len(text) > len(candidate.input_text)
-                    and text.startswith(candidate.input_text)
-                ):
-                    return None
-                compatible = self._can_merge_input(candidate, field_key) or (
-                    self._same_field_elements(candidate.element, element)
+                key_compatible = self._can_merge_input(candidate, field_key)
+                same_elements = self._same_field_elements(candidate.element, element)
+                old_text = candidate.input_text or ""
+                extends = bool(
+                    old_text and len(text) > len(old_text) and text.startswith(old_text)
                 )
+                compatible = key_compatible or same_elements
                 if not compatible:
                     return None
                 elapsed = (now - candidate.timestamp).total_seconds()
-                if elapsed < 0 or elapsed > 2.5:
-                    return None
+                if non_input_seen == 0:
+                    # Пауза при вводе в то же поле может быть любой длительности.
+                    if not (key_compatible or extends):
+                        return None
+                else:
+                    if not extends or elapsed < 0 or elapsed > 2.5:
+                        return None
                 return candidate
             non_input_seen += 1
             if non_input_seen > 1:
