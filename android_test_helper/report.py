@@ -123,12 +123,12 @@ def _humanize_step_base(step: Step) -> str:
     if action == "input":
         text = step.input_text
         field = field_name(element) if element is not None else ""
-        if field:
+        if field and element is not None and field != element_kind(element):
             if text:
                 return f"В поле «{field}» ввел значение «{text}»"
             return f"Очистил поле «{field}»"
         if text:
-            return f"Ввел значение «{text}»"
+            return f"Ввел в поле ввода значение «{text}»"
         return "Очистил поле ввода"
 
     if element is not None:

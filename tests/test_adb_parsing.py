@@ -261,6 +261,30 @@ class AdbClientTests(unittest.TestCase):
             ],
         )
 
+    def test_start_uiautomator_events_command(self) -> None:
+        captured: list[list[str]] = []
+
+        class FakePopen:
+            def __init__(self, command, **kwargs):
+                captured.append(list(command))
+                self.stdout = None
+
+        client = AdbClient("adb", popen_factory=FakePopen)
+        client.start_uiautomator_events("emulator-5554")
+        self.assertEqual(
+            captured,
+            [
+                [
+                    "adb",
+                    "-s",
+                    "emulator-5554",
+                    "shell",
+                    "uiautomator",
+                    "events",
+                ]
+            ],
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

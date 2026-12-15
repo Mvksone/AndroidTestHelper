@@ -260,9 +260,6 @@ def field_name(element: UiElement) -> str:
             label = humanize_resource_name(element.resource_short)
             if label:
                 return label
-        label = _clean(element.text)
-        if label:
-            return label
         return element_kind(element)
     label = _clean(element.label)
     if label:
@@ -385,7 +382,11 @@ def input_description(element: UiElement | None, text: str) -> str:
         name = "Ввод текста"
         suffix = ""
     else:
-        name = f"Ввод текста в поле «{field_name(element)}»"
+        field = field_name(element)
+        if field and field != element_kind(element):
+            name = f"Ввод текста в поле «{field}»"
+        else:
+            name = "Ввод текста"
         suffix = f" (resource-id: {element.resource_id})" if element.resource_id else ""
     if text:
         return f"{name}{suffix}: «{text}»"

@@ -24,6 +24,7 @@ android_test_helper/
   adb_parsing.py               чистый разбор вывода adb
   event_parser.py              getevent → Gesture (жесты, клавиши, ввод текста)
   ui_hierarchy.py              разбор uiautomator dump, поиск элементов, имена, заголовок экрана
+  ui_events.py                 разбор потока accessibility-событий uiautomator events (прототип)
   screen_context.py            Activity/фрагмент/контекст экрана и разбор logcat
   recorder.py                  фоновая запись, UI-мониторинг, logcat, скриншоты, шаги
   metadata.py                  git и шапка баг-репорта
@@ -70,6 +71,11 @@ tests/                         unittest-тесты и поддельные adb/g
   без проверки временного окна.
 - **logcat прикладывается к отчёту** файлом `logcat.txt` (папка отчёта и ZIP),
   но не разбирается в шаги, кроме Activity/фрагментов.
+- **Режим захвата UI** задаётся `AppConfig.ui_mode` (`"dump"` по умолчанию или
+  `"events"` — прототип на `uiautomator events`). В режиме `events` нельзя
+  одновременно запускать `uiautomator dump`: на устройстве одно подключение
+  `UiAutomation`. Режим событий не знает `resource-id` и границ элементов,
+  но даёт готовую семантику кликов/ввода/смены окна и поля для склейки шагов.
 - Группировка шагов по экрану/фрагменту показывается в GUI и отчёте.
 - Шаги и текст отчёта — на русском, кодировка UTF‑8, переводы строк `\n`.
 - `Step` — датакласс с дефолтами для новых полей (историческая совместимость
@@ -84,7 +90,8 @@ python -m unittest discover -s tests -v
 Тесты используют поддельные `adb`/`git` без реального устройства. При изменении
 логики записи добавляйте/обновляйте тесты в `tests/test_recorder.py`,
 `tests/test_event_parser.py`, `tests/test_ui_hierarchy.py`,
-`tests/test_screen_context.py`, `tests/test_report.py` и `tests/test_gui_workflow.py`.
+`tests/test_ui_events.py`, `tests/test_screen_context.py`, `tests/test_report.py`
+и `tests/test_gui_workflow.py`.
 Для сквозного GUI-теста нужен доступный Tk (на Windows он есть).
 
 ## Соглашения по коду

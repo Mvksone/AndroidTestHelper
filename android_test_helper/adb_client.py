@@ -176,6 +176,25 @@ class AdbClient:
         except OSError as exc:
             raise AdbError(f"Не удалось запустить logcat: {exc}") from exc
 
+    def start_uiautomator_events(self, serial: str) -> subprocess.Popen:
+        """Запустить поток accessibility-событий ``uiautomator events``."""
+        command = self._base_command(["shell", "uiautomator", "events"], serial)
+        try:
+            return self._popen_factory(
+                command,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                bufsize=1,
+                **hidden_subprocess_kwargs(),
+            )
+        except FileNotFoundError as exc:
+            raise AdbError(f"adb не найден по пути: {self.adb_path}") from exc
+        except OSError as exc:
+            raise AdbError(f"Не удалось запустить uiautomator events: {exc}") from exc
+
     def start_getevent(self, serial: str) -> subprocess.Popen:
         command = self._base_command(["shell", "getevent", "-lt"], serial)
         try:

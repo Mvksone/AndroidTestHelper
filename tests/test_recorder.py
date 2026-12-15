@@ -10,6 +10,7 @@ from pathlib import Path
 
 from android_test_helper.models import DisplayInfo, TouchConfig
 from android_test_helper.recorder import Recorder
+from android_test_helper.report import humanize_step
 
 PNG = b"\x89PNG\r\n\x1a\n" + b"fake-png"
 DISPLAY = DisplayInfo(1080, 2400, 0)
@@ -201,6 +202,18 @@ class ContextFakeAdb(LogcatFakeAdb):
 
     def get_foreground_activity(self, serial: str, package: str = "") -> str:
         return self.activity
+
+
+class UiEventsFakeAdb(FakeAdb):
+    def __init__(self, event_lines: list[str], **kwargs) -> None:
+        super().__init__(**kwargs)
+        self.event_lines = event_lines
+        self.events_procs: list[FakeProc] = []
+
+    def start_uiautomator_events(self, serial: str):
+        proc = FakeProc(self.event_lines)
+        self.events_procs.append(proc)
+        return proc
 
 
 def wait_until(predicate, timeout: float = 3.0) -> bool:
@@ -711,6 +724,89 @@ class RecorderTests(unittest.TestCase):
                 text = recorder.logcat_path.read_text(encoding="utf-8")
                 self.assertIn("logcat from start", text)
                 self.assertEqual(len(adb.logcat_procs), 1)
+            finally:
+                recorder.close()
+
+    def test_events_mode_enriches_tap_from_accessibility_event(self) -> None:
+        click_event = (
+            "12-15 13:52:25.123 EventType: TYPE_VIEW_CLICKED; EventTime: 185419; "
+            "PackageName: com.example.app; MovementGranularity: 0; Action: 0; "
+            "[ ClassName: android.widget.Button; Text: [Войти]; "
+            "ContentDescription: null; IsEnabled: true; IsPassword: false; ]"
+        )
+        with tempfile.TemporaryDirectory(prefix="ath_rec_") as tmp:
+            adb = UiEventsFakeAdb([click_event])
+            recorder = Recorder(
+                adb,
+                "emulator-5554",
+                DISPLAY,
+                TOUCH,
+                screenshot_delay=0.01,
+                temp_root=tmp,
+                package="com.example.app",
+                ui_mode="events",
+            )
+            try:
+                recorder.start()
+                self.assertTrue(
+                    wait_until(
+                        lambda: recorder.step_count() == 1
+                        and "Войти" in recorder.snapshot_steps()[0].description
+                    )
+                )
+                step = recorder.snapshot_steps()[0]
+                self.assertEqual(step.action, "tap")
+                self.assertFalse(step.raw_only)
+                self.assertIsNotNone(step.element)
+                self.assertIn("кнопка «Войти»", step.description)
+                self.assertEqual(humanize_step(step), "Нажал на кнопку «Войти»")
+            finally:
+                recorder.close()
+
+    def test_events_mode_records_text_changed_without_ui_dump(self) -> None:
+        focus_event = (
+            "12-15 13:52:25.400 EventType: TYPE_VIEW_FOCUSED; EventTime: 10; "
+            "PackageName: com.example.app; [ ClassName: android.widget.EditText; "
+            "Text: []; ContentDescription: Пароль; IsEnabled: true; "
+            "IsPassword: true; ]"
+        )
+        text_event = (
+            "12-15 13:52:25.500 EventType: TYPE_VIEW_TEXT_CHANGED; EventTime: 11; "
+            "PackageName: com.example.app; [ ClassName: android.widget.EditText; "
+            "Text: [22]; ContentDescription: Пароль; IsEnabled: true; "
+            "IsPassword: true; ]"
+        )
+        with tempfile.TemporaryDirectory(prefix="ath_rec_") as tmp:
+            adb = UiEventsFakeAdb([focus_event, text_event], lines=[])
+            recorder = Recorder(
+                adb,
+                "emulator-5554",
+                DISPLAY,
+                TOUCH,
+                screenshot_delay=0.01,
+                temp_root=tmp,
+                package="com.example.app",
+                ui_mode="events",
+            )
+            try:
+                recorder.start()
+                self.assertTrue(
+                    wait_until(
+                        lambda: any(
+                            step.action == "input" and step.input_text == "22"
+                            for step in recorder.snapshot_steps()
+                        )
+                    )
+                )
+                step = next(
+                    step for step in recorder.snapshot_steps() if step.action == "input"
+                )
+                self.assertIn("Пароль", step.description)
+                self.assertIn("«22»", step.description)
+                self.assertEqual(
+                    humanize_step(step),
+                    "В поле «Пароль» ввел значение «22»",
+                )
             finally:
                 recorder.close()
 

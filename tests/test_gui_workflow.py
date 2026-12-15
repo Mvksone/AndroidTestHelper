@@ -219,7 +219,12 @@ class GuiWorkflowTests(unittest.TestCase):
                     app.description_text.insert("1.0", "Открыть приложение и нажать «Войти»")
 
                     app.start_recording()
-                    self.assertTrue(pump(root, lambda: app._recording and app._displayed_count == 1))
+                    self.assertTrue(
+                        pump(root, lambda: app._recording and app._displayed_count == 1),
+                        f"message={app.message_label.cget('text')} errors={errors} "
+                        f"recording={app._recording} displayed={app._displayed_count} "
+                        f"recorder={app._recorder}",
+                    )
                     self.assertIn("Запись", app.status_label.cget("text"))
                     user_ids = app.user_steps_tree.get_children()
                     raw_ids = app.raw_steps_tree.get_children()

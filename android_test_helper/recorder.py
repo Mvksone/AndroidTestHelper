@@ -22,6 +22,7 @@ from .models import DisplayInfo, Step, TouchConfig, UiElement, now_local
 from .screen_context import (
     ScreenContext,
     ScreenTracker,
+    activity_short,
     describe_ui_change,
 )
 from .ui_hierarchy import (
@@ -30,6 +31,16 @@ from .ui_hierarchy import (
     element_key,
     field_key as ui_field_key,
     input_description,
+)
+from .ui_events import (
+    TYPE_VIEW_CLICKED,
+    TYPE_VIEW_FOCUSED,
+    TYPE_VIEW_LONG_CLICKED,
+    TYPE_VIEW_TEXT_CHANGED,
+    TYPE_WINDOW_STATE_CHANGED,
+    UiEvent,
+    is_keyboard_package,
+    parse_uiautomator_event_line,
 )
 from .utils import plural_ru
 
@@ -69,6 +80,7 @@ class Recorder:
         package: str = "",
         ui_enabled: bool = True,
         ui_poll_interval: float = 0.7,
+        ui_mode: str = "dump",
     ) -> None:
         self._client = client
         self._serial = serial
@@ -76,7 +88,15 @@ class Recorder:
         self._touch = touch
         self._screenshot_delay = max(0.0, screenshot_delay)
         self._package = (package or "").strip()
-        self._ui_enabled = ui_enabled
+        self._ui_mode = (
+            "events"
+            if str(ui_mode or "").strip().lower()
+            in ("events", "ui_events", "uiautomator_events")
+            else "dump"
+        )
+        # В режиме событий uiautomator dump не запускаем: на устройстве может
+        # быть только одно подключение UiAutomation.
+        self._ui_enabled = bool(ui_enabled) and self._ui_mode != "events"
         self._ui_poll_interval = max(0.05, float(ui_poll_interval))
         self._session_dir = Path(tempfile.mkdtemp(prefix="ath_", dir=str(temp_root) if temp_root else None))
         self._steps: list[Step] = []
@@ -118,6 +138,17 @@ class Recorder:
         self._inputs_initialized = False
         self._pending_shot_ids: set[int] = set()
 
+        # --- прототип: поток accessibility-событий uiautomator events ---
+        self._events_starter = self._find_events_starter(client)
+        self._events_proc = None
+        self._events_thread: threading.Thread | None = None
+        self._events_stop = threading.Event()
+        self._pending_touch_steps: deque[tuple[Step, float]] = deque(maxlen=50)
+        self._pending_click_events: deque[tuple[str, UiElement, float]] = deque(maxlen=50)
+        self._events_field: UiElement | None = None
+        self._events_field_key = ""
+        self._events_field_seq = 0
+
         # --- logcat с момента начала записи ---
         self._logcat_path = self._session_dir / "logcat.txt"
         self._logcat_starter = self._find_logcat_starter(client)
@@ -138,6 +169,14 @@ class Recorder:
     @staticmethod
     def _find_logcat_starter(client):
         for name in ("start_logcat", "start_logcat_stream"):
+            method = getattr(client, name, None)
+            if callable(method):
+                return method
+        return None
+
+    @staticmethod
+    def _find_events_starter(client):
+        for name in ("start_uiautomator_events", "start_ui_events"):
             method = getattr(client, name, None)
             if callable(method):
                 return method
@@ -215,6 +254,11 @@ class Recorder:
         self._ui_failures = 0
         self._tracker.reset()
         self._last_activity_poll = 0.0
+        self._pending_touch_steps.clear()
+        self._pending_click_events.clear()
+        self._events_field = None
+        self._events_field_key = ""
+        self._events_field_seq = 0
         with self._step_lock:
             self._step_pre.clear()
         with self._logcat_lock:
@@ -234,6 +278,8 @@ class Recorder:
         self._started_monotonic = time.monotonic()
         self._recording = True
         self._start_logcat()
+        if self._ui_mode == "events":
+            self._start_ui_events()
         if self._ui_enabled and self._ui_dump is not None:
             # Первый снимок берём сразу, чтобы к первому касанию уже была
             # известна иерархия интерфейса и исходный текст полей ввода.
@@ -242,8 +288,8 @@ class Recorder:
                 self._tracker.update_from_ui(initial, self._display)
                 self._store_snapshot(initial)
                 self._process_snapshot_for_input(initial, time.monotonic())
-            self._refresh_activity()
-            self._last_activity_poll = time.monotonic()
+        self._refresh_activity()
+        self._last_activity_poll = time.monotonic()
         self._reader = threading.Thread(target=self._read_loop, name="ath-event-reader", daemon=True)
         self._reader.start()
         if self._ui_enabled and self._ui_dump is not None:
@@ -263,6 +309,7 @@ class Recorder:
     def stop(self) -> None:
         self._stop_event.set()
         self._ui_stop.set()
+        self._stop_ui_events()
         self._stop_logcat()
         proc = self._proc
         if proc is not None and proc.poll() is None:
@@ -390,12 +437,25 @@ class Recorder:
             self._steps.append(step)
             self._action_events.append((id(step), action_time))
             self._step_pre[id(step)] = (snapshot, context, action_time)
+            if self._ui_mode == "events" and gesture.action in ("tap", "long_press"):
+                self._pending_touch_steps.append((step, action_time))
         self._queue.put((step, self._screenshot_delay))
+        if self._ui_mode == "events" and gesture.action in ("tap", "long_press"):
+            now = time.monotonic()
+            self._match_pending_click_to_touch(step, gesture.action, now)
+            self._flush_pending_click_events(now)
 
     def _handle_hardware_text(self, gesture: Gesture) -> None:
         snapshot, _ = self._latest_snapshot()
         element = snapshot.focused_editable() if snapshot is not None else None
         field_key = ui_field_key(element) if element is not None else ""
+        if element is None and self._ui_mode == "events":
+            with self._step_lock:
+                event_field = self._events_field
+                event_key = self._events_field_key
+            if event_field is not None:
+                element = event_field
+                field_key = event_key
         with self._step_lock:
             self._record_input_locked(gesture.text, element, field_key)
 
@@ -487,6 +547,263 @@ class Recorder:
             self._logcat_proc = None
             self._logcat_thread = None
             self._logcat_file = None
+
+    # ------------------------------------------------------------------ uiautomator events (прототип)
+    def _start_ui_events(self) -> None:
+        starter = self._events_starter
+        if starter is None:
+            return
+        try:
+            proc = starter(self._serial)
+        except Exception:
+            return
+        if proc is None or getattr(proc, "stdout", None) is None:
+            try:
+                proc.kill()
+            except Exception:
+                pass
+            return
+        self._events_proc = proc
+        self._events_stop = threading.Event()
+        self._events_thread = threading.Thread(
+            target=self._ui_events_loop,
+            args=(proc.stdout, self._events_stop),
+            name="ath-ui-events",
+            daemon=True,
+        )
+        self._events_thread.start()
+
+    def _stop_ui_events(self) -> None:
+        self._events_stop.set()
+        proc = self._events_proc
+        if proc is not None and proc.poll() is None:
+            try:
+                proc.terminate()
+            except Exception:
+                pass
+        thread = self._events_thread
+        if thread is not None and thread is not threading.current_thread() and thread.is_alive():
+            thread.join(timeout=1.5)
+        if proc is not None and proc.poll() is None:
+            try:
+                proc.kill()
+            except Exception:
+                pass
+        if thread is not None and thread is not threading.current_thread() and thread.is_alive():
+            thread.join(timeout=1.0)
+        self._events_proc = None
+        self._events_thread = None
+
+    def _ui_events_loop(self, stream, stop) -> None:
+        try:
+            if stream is None:
+                return
+            for line in stream:
+                if stop.is_set() or self._stop_event.is_set():
+                    break
+                if isinstance(line, bytes):
+                    line = line.decode("utf-8", errors="replace")
+                self._handle_ui_event_line(line)
+        except Exception:
+            pass
+
+    def _handle_ui_event_line(self, line: str) -> None:
+        now = time.monotonic()
+        self._flush_pending_click_events(now)
+        event = parse_uiautomator_event_line(line)
+        if event is None:
+            return
+        if is_keyboard_package(event.package, self._package):
+            return
+        if event.event_type in (TYPE_VIEW_CLICKED, TYPE_VIEW_LONG_CLICKED):
+            self._handle_click_event(event, now)
+        elif event.event_type == TYPE_VIEW_FOCUSED:
+            self._handle_focus_event(event)
+        elif event.event_type == TYPE_VIEW_TEXT_CHANGED:
+            self._handle_text_changed_event(event)
+        elif event.event_type == TYPE_WINDOW_STATE_CHANGED:
+            self._handle_window_state_event(event, now)
+
+    def _enrich_touch_step(self, step: Step, action: str, element: UiElement) -> None:
+        if not element.label and not element.class_name:
+            return
+        with self._step_lock:
+            step.raw_only = False
+            step.element = element
+            if action == "long_press":
+                step.description = f"Долгое нажатие: {describe_element(element)}"
+            else:
+                step.description = f"Тап: {describe_element(element)}"
+
+    def _handle_click_event(self, event: UiEvent, now: float) -> None:
+        action = "long_press" if event.event_type == TYPE_VIEW_LONG_CLICKED else "tap"
+        element = event.to_element()
+        if not element.label and not element.class_name:
+            return
+        matched: Step | None = None
+        with self._step_lock:
+            for index in range(len(self._pending_touch_steps) - 1, -1, -1):
+                step, moment = self._pending_touch_steps[index]
+                if now - moment > 2.0:
+                    continue
+                if step.action != action:
+                    continue
+                try:
+                    del self._pending_touch_steps[index]
+                except IndexError:
+                    pass
+                matched = step
+                break
+            if matched is None:
+                self._pending_click_events.append((action, element, now))
+        if matched is not None:
+            self._enrich_touch_step(matched, action, element)
+            return
+        timer = threading.Timer(
+            0.8, lambda: self._flush_pending_click_events(time.monotonic())
+        )
+        timer.daemon = True
+        timer.start()
+
+    def _match_pending_click_to_touch(self, step: Step, action: str, now: float) -> None:
+        matched: UiElement | None = None
+        with self._step_lock:
+            for index, (event_action, element, moment) in enumerate(
+                list(self._pending_click_events)
+            ):
+                if event_action != action or now - moment > 2.0:
+                    continue
+                try:
+                    del self._pending_click_events[index]
+                except IndexError:
+                    pass
+                matched = element
+                break
+        if matched is not None:
+            self._enrich_touch_step(step, action, matched)
+
+    def _flush_pending_click_events(self, now: float) -> None:
+        if self._stop_event.is_set():
+            return
+        pending: list[tuple[str, UiElement, float]] = []
+        with self._step_lock:
+            while (
+                self._pending_click_events
+                and now - self._pending_click_events[0][2] >= 0.8
+            ):
+                pending.append(self._pending_click_events.popleft())
+        for action, element, moment in pending:
+            context = self._tracker.context()
+            if action == "long_press":
+                description = f"Долгое нажатие: {describe_element(element)}"
+            else:
+                description = f"Тап: {describe_element(element)}"
+            step = Step(
+                action=action,
+                description=description,
+                timestamp=now_local(),
+                element=element,
+                screen_title=context.title,
+                activity=context.activity,
+                fragment=context.fragment,
+            )
+            with self._step_lock:
+                self._steps.append(step)
+                self._action_events.append((id(step), moment))
+            self._queue.put((step, self._screenshot_delay))
+
+    def _handle_focus_event(self, event: UiEvent) -> None:
+        element = event.to_element()
+        if not element.is_editable and not event.is_password:
+            return
+        with self._step_lock:
+            self._events_field_seq += 1
+            self._events_field = element
+            self._events_field_key = (
+                f"event|{element.package}|{element.class_name}|"
+                f"{element.content_desc}|{self._events_field_seq}"
+            )
+
+    def _handle_text_changed_event(self, event: UiEvent) -> None:
+        element = event.to_element()
+        with self._step_lock:
+            field = self._events_field
+            if (
+                field is not None
+                and (not element.package or field.package == element.package)
+                and (not element.class_name or field.class_name == element.class_name)
+            ):
+                field.text = event.text
+                field.password = field.password or event.is_password
+                element = field
+                key = self._events_field_key
+            else:
+                self._events_field_seq += 1
+                element.text = event.text
+                key = (
+                    f"event|{element.package}|{element.class_name}|"
+                    f"{element.content_desc}|{self._events_field_seq}"
+                )
+                self._events_field = element
+                self._events_field_key = key
+            if self._password_text_is_hidden(element, event.text):
+                return
+            last = self._steps[-1] if self._steps else None
+            if (
+                last is not None
+                and last.action in ("tap", "long_press")
+                and last.element is not None
+                and last.element.is_editable
+                and not last.raw_only
+            ):
+                last.raw_only = True
+            self._record_input_locked(event.text, element, key)
+
+    def _handle_window_state_event(self, event: UiEvent, now: float) -> None:
+        if (
+            self._package
+            and event.package
+            and event.package != self._package
+            and not event.package.startswith("android")
+        ):
+            return
+        class_short = event.short_class
+        if class_short.lower().endswith("activity"):
+            activity = (
+                f"{event.package}/.{class_short}"
+                if event.package
+                else event.class_name
+            )
+            self._tracker.set_activity(activity)
+        if event.text:
+            self._tracker.set_title(event.text)
+        if self._activity_fetcher is not None:
+            threading.Thread(
+                target=self._refresh_activity,
+                name="ath-activity-refresh",
+                daemon=True,
+            ).start()
+        with self._step_lock:
+            action_events = list(self._action_events)
+            steps = list(self._steps)
+        if not action_events:
+            return
+        step_id, moment = action_events[-1]
+        if now - moment > 2.0:
+            return
+        target = next((step for step in steps if id(step) == step_id), None)
+        if target is None or target.raw_only or target.result:
+            return
+        context = self._tracker.context()
+        title = (
+            event.text
+            or context.title
+            or activity_short(context.activity)
+            or class_short
+        )
+        if title:
+            with self._step_lock:
+                target.result = f"открылся экран «{title}»"
 
     # ------------------------------------------------------------------ снимки интерфейса
     def _fetch_snapshot(self) -> UiSnapshot | None:

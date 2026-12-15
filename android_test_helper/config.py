@@ -18,6 +18,7 @@ class AppConfig:
     package_name: str = ""
     project_path: str = ""
     export_dir: str = ""
+    ui_mode: str = "dump"
 
 
 def default_config_path() -> Path:

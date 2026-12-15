@@ -302,6 +302,13 @@ class ScreenTracker:
                 self._context.activity = activity
                 self._context.fragment = ""
 
+    def set_title(self, title: str) -> None:
+        value = " ".join((title or "").split())
+        if not value:
+            return
+        with self._lock:
+            self._context.title = value
+
     def apply_event(self, event: LogcatEvent) -> None:
         with self._lock:
             if event.activity and event.activity != self._context.activity:
