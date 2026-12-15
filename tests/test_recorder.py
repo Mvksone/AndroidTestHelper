@@ -810,6 +810,93 @@ class RecorderTests(unittest.TestCase):
             finally:
                 recorder.close()
 
+    def test_events_mode_reconstructs_password_from_ime_keys(self) -> None:
+        focus_event = (
+            "12-15 13:52:25.400 EventType: TYPE_VIEW_FOCUSED; EventTime: 10; "
+            "PackageName: com.example.app; [ ClassName: android.widget.EditText; "
+            "Text: []; ContentDescription: Пароль; IsEnabled: true; "
+            "IsPassword: true; ]"
+        )
+        key_event = (
+            "12-15 13:52:25.500 EventType: TYPE_VIEW_CLICKED; EventTime: 11; "
+            "PackageName: com.google.android.inputmethod.latin; "
+            "[ ClassName: android.widget.Button; Text: [2]; "
+            "ContentDescription: 2; IsEnabled: true; IsPassword: false; ]"
+        )
+        with tempfile.TemporaryDirectory(prefix="ath_rec_") as tmp:
+            adb = UiEventsFakeAdb([focus_event, key_event, key_event], lines=[])
+            recorder = Recorder(
+                adb,
+                "emulator-5554",
+                DISPLAY,
+                TOUCH,
+                screenshot_delay=0.01,
+                temp_root=tmp,
+                package="com.example.app",
+                ui_mode="events",
+            )
+            try:
+                recorder.start()
+                self.assertTrue(
+                    wait_until(
+                        lambda: any(
+                            step.action == "input" and step.input_text == "22"
+                            for step in recorder.snapshot_steps()
+                        )
+                    )
+                )
+                step = next(
+                    step for step in recorder.snapshot_steps() if step.action == "input"
+                )
+                self.assertEqual(step.input_text, "22")
+                self.assertEqual(
+                    humanize_step(step),
+                    "В поле «Пароль» ввел значение «22»",
+                )
+                self.assertNotIn("•", step.description)
+            finally:
+                recorder.close()
+
+    def test_events_mode_ignores_masked_password_text(self) -> None:
+        focus_event = (
+            "12-15 13:52:25.400 EventType: TYPE_VIEW_FOCUSED; EventTime: 10; "
+            "PackageName: com.example.app; [ ClassName: android.widget.EditText; "
+            "Text: []; ContentDescription: Пароль; IsEnabled: true; "
+            "IsPassword: true; ]"
+        )
+        masked_event = (
+            "12-15 13:52:25.500 EventType: TYPE_VIEW_TEXT_CHANGED; EventTime: 11; "
+            "PackageName: com.example.app; [ ClassName: android.widget.EditText; "
+            "Text: [••••]; ContentDescription: Пароль; IsEnabled: true; "
+            "IsPassword: true; ]"
+        )
+        with tempfile.TemporaryDirectory(prefix="ath_rec_") as tmp:
+            adb = UiEventsFakeAdb([focus_event, masked_event], lines=[])
+            recorder = Recorder(
+                adb,
+                "emulator-5554",
+                DISPLAY,
+                TOUCH,
+                screenshot_delay=0.01,
+                temp_root=tmp,
+                package="com.example.app",
+                ui_mode="events",
+            )
+            try:
+                recorder.start()
+                self.assertTrue(
+                    wait_until(
+                        lambda: recorder._tracker is not None
+                        and len(adb.events_procs) == 1
+                    )
+                )
+                time.sleep(0.15)
+                self.assertFalse(
+                    any(step.action == "input" for step in recorder.snapshot_steps())
+                )
+            finally:
+                recorder.close()
+
 
 if __name__ == "__main__":
     unittest.main()

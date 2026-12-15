@@ -60,6 +60,38 @@ class HumanizeResourceTests(unittest.TestCase):
             "Вход в приложение",
         )
 
+    def test_input_description_uses_hint_and_field_mode(self) -> None:
+        snapshot = UiSnapshot.from_xml(
+            '<hierarchy><node text="" resource-id="" class="android.widget.EditText" '
+            'package="com.example.app" hint="Введите пароль" password="true" '
+            'focused="true" bounds="[0,0][500,120]" /></hierarchy>'
+        )
+        element = snapshot.editable_elements()[0]
+        self.assertEqual(element.input_mode, "пароль")
+        self.assertEqual(
+            input_description(element, "22"),
+            "Ввод текста в поле «Введите пароль» (режим: пароль): «22»",
+        )
+
+    def test_input_mode_detection(self) -> None:
+        base = (
+            '<hierarchy><node text="" resource-id="{rid}" '
+            'class="android.widget.EditText" package="com.example.app" '
+            'hint="{hint}" bounds="[0,0][500,120]" /></hierarchy>'
+        )
+        email = UiSnapshot.from_xml(
+            base.format(rid="com.example.app:id/et_email", hint="")
+        ).editable_elements()[0]
+        phone = UiSnapshot.from_xml(
+            base.format(rid="", hint="Введите телефон")
+        ).editable_elements()[0]
+        code = UiSnapshot.from_xml(
+            base.format(rid="", hint="Код из SMS")
+        ).editable_elements()[0]
+        self.assertEqual(email.input_mode, "email")
+        self.assertEqual(phone.input_mode, "телефон")
+        self.assertEqual(code.input_mode, "число")
+
 
 class ParseHierarchyTests(unittest.TestCase):
     def test_parse_elements(self) -> None:

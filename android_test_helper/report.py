@@ -124,9 +124,15 @@ def _humanize_step_base(step: Step) -> str:
         text = step.input_text
         field = field_name(element) if element is not None else ""
         if field and element is not None and field != element_kind(element):
+            mode = element.input_mode
+            mode_suffix = (
+                f" (режим: {mode})"
+                if mode != "текст" and field.lower() != mode.lower()
+                else ""
+            )
             if text:
-                return f"В поле «{field}» ввел значение «{text}»"
-            return f"Очистил поле «{field}»"
+                return f"В поле «{field}»{mode_suffix} ввел значение «{text}»"
+            return f"Очистил поле «{field}»{mode_suffix}"
         if text:
             return f"Ввел в поле ввода значение «{text}»"
         return "Очистил поле ввода"

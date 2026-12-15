@@ -148,6 +148,8 @@ class Recorder:
         self._events_field: UiElement | None = None
         self._events_field_key = ""
         self._events_field_seq = 0
+        self._ime_buffer = ""
+        self._event_known_texts: dict[str, str] = {}
 
         # --- logcat с момента начала записи ---
         self._logcat_path = self._session_dir / "logcat.txt"
@@ -259,6 +261,8 @@ class Recorder:
         self._events_field = None
         self._events_field_key = ""
         self._events_field_seq = 0
+        self._ime_buffer = ""
+        self._event_known_texts.clear()
         with self._step_lock:
             self._step_pre.clear()
         with self._logcat_lock:
@@ -458,6 +462,13 @@ class Recorder:
                 field_key = event_key
         with self._step_lock:
             self._record_input_locked(gesture.text, element, field_key)
+            if (
+                self._ui_mode == "events"
+                and field_key
+                and field_key == self._events_field_key
+            ):
+                self._ime_buffer = gesture.text
+                self._event_known_texts[field_key] = gesture.text
 
     def _capture_screenshot(self, prefix: str) -> str:
         png = self._client.screencap_png(self._serial)
@@ -614,6 +625,8 @@ class Recorder:
         if event is None:
             return
         if is_keyboard_package(event.package, self._package):
+            if event.event_type in (TYPE_VIEW_CLICKED, TYPE_VIEW_LONG_CLICKED):
+                self._handle_ime_click_event(event)
             return
         if event.event_type in (TYPE_VIEW_CLICKED, TYPE_VIEW_LONG_CLICKED):
             self._handle_click_event(event, now)
@@ -640,6 +653,10 @@ class Recorder:
         element = event.to_element()
         if not element.label and not element.class_name:
             return
+        if element.is_editable:
+            self._set_event_field(element)
+        else:
+            self._clear_event_field()
         matched: Step | None = None
         with self._step_lock:
             for index in range(len(self._pending_touch_steps) - 1, -1, -1):
@@ -712,27 +729,70 @@ class Recorder:
                 self._action_events.append((id(step), moment))
             self._queue.put((step, self._screenshot_delay))
 
+    def _set_event_field(self, element: UiElement, force_new: bool = False) -> None:
+        identity = (
+            element.package,
+            element.class_name,
+            element.content_desc.lower(),
+            element.password,
+        )
+        with self._step_lock:
+            current = self._events_field
+            current_identity = (
+                (
+                    current.package,
+                    current.class_name,
+                    current.content_desc.lower(),
+                    current.password,
+                )
+                if current is not None
+                else None
+            )
+            if force_new or current_identity != identity:
+                self._events_field_seq += 1
+                key = (
+                    f"event|{element.package}|{element.class_name}|"
+                    f"{element.content_desc}|{self._events_field_seq}"
+                )
+                self._events_field = element
+                self._events_field_key = key
+                self._event_known_texts[key] = element.text
+                self._ime_buffer = (
+                    ""
+                    if self._password_text_is_hidden(element, element.text)
+                    else element.text
+                )
+            else:
+                self._events_field = element
+
+    def _clear_event_field(self) -> None:
+        with self._step_lock:
+            self._events_field = None
+            self._events_field_key = ""
+            self._ime_buffer = ""
+
     def _handle_focus_event(self, event: UiEvent) -> None:
         element = event.to_element()
         if not element.is_editable and not event.is_password:
             return
-        with self._step_lock:
-            self._events_field_seq += 1
-            self._events_field = element
-            self._events_field_key = (
-                f"event|{element.package}|{element.class_name}|"
-                f"{element.content_desc}|{self._events_field_seq}"
-            )
+        self._set_event_field(element)
 
     def _handle_text_changed_event(self, event: UiEvent) -> None:
         element = event.to_element()
         with self._step_lock:
             field = self._events_field
-            if (
+            same_field = (
                 field is not None
                 and (not element.package or field.package == element.package)
                 and (not element.class_name or field.class_name == element.class_name)
-            ):
+                and (
+                    not element.content_desc
+                    or not field.content_desc
+                    or element.content_desc == field.content_desc
+                )
+                and (not event.is_password or field.password)
+            )
+            if same_field:
                 field.text = event.text
                 field.password = field.password or event.is_password
                 element = field
@@ -746,8 +806,17 @@ class Recorder:
                 )
                 self._events_field = element
                 self._events_field_key = key
+                self._ime_buffer = ""
+                self._event_known_texts[key] = ""
             if self._password_text_is_hidden(element, event.text):
                 return
+            if (
+                key in self._event_known_texts
+                and self._event_known_texts[key] == event.text
+            ):
+                return
+            self._event_known_texts[key] = event.text
+            self._ime_buffer = event.text
             last = self._steps[-1] if self._steps else None
             if (
                 last is not None
@@ -756,8 +825,34 @@ class Recorder:
                 and last.element.is_editable
                 and not last.raw_only
             ):
+                self._copy_field_meta(element, last.element)
                 last.raw_only = True
             self._record_input_locked(event.text, element, key)
+
+    def _handle_ime_click_event(self, event: UiEvent) -> None:
+        token = (event.text or event.content_desc or "").strip()
+        if not token:
+            return
+        lower = token.lower()
+        with self._step_lock:
+            field = self._events_field
+            key = self._events_field_key
+            if field is None or not key:
+                return
+            if not (field.password or field.input_mode == "пароль"):
+                return
+            buffer = self._ime_buffer
+            if lower in ("пробел", "space", "spacebar", "␣"):
+                new_text = buffer + " "
+            elif lower in ("удалить", "delete", "backspace", "стереть", "del", "⌫"):
+                new_text = buffer[:-1] if buffer else ""
+            elif len(token) == 1:
+                new_text = buffer + token
+            else:
+                return
+            self._ime_buffer = new_text
+            self._event_known_texts[key] = new_text
+            self._record_input_locked(new_text, field, key)
 
     def _handle_window_state_event(self, event: UiEvent, now: float) -> None:
         if (
@@ -767,6 +862,7 @@ class Recorder:
             and not event.package.startswith("android")
         ):
             return
+        self._clear_event_field()
         class_short = event.short_class
         if class_short.lower().endswith("activity"):
             activity = (
@@ -792,7 +888,12 @@ class Recorder:
         if now - moment > 2.0:
             return
         target = next((step for step in steps if id(step) == step_id), None)
-        if target is None or target.raw_only or target.result:
+        if (
+            target is None
+            or target.raw_only
+            or target.result
+            or target.action not in ("tap", "long_press", "key")
+        ):
             return
         context = self._tracker.context()
         title = (
@@ -968,12 +1069,26 @@ class Recorder:
     @staticmethod
     def _password_text_is_hidden(element: UiElement, text: str) -> bool:
         """UI-иерархия может отдавать пароль пустым или точками — это не значение."""
-        if not element.password:
-            return False
         stripped = (text or "").strip()
         if not stripped:
+            return element.password or element.input_mode == "пароль"
+        masked = all(char in "•●·*▪■◦✱" for char in stripped)
+        if masked:
             return True
-        return all(char in "•●·*▪" for char in stripped)
+        return False
+
+    @staticmethod
+    def _copy_field_meta(target: UiElement, source: UiElement | None) -> None:
+        """Дополнить поле подсказкой/идентификатором из предыдущего тапа по нему."""
+        if source is None or not source.is_editable:
+            return
+        if not target.hint and source.hint:
+            target.hint = source.hint
+        if not target.content_desc and source.content_desc:
+            target.content_desc = source.content_desc
+        if not target.resource_id and source.resource_id:
+            target.resource_id = source.resource_id
+        target.password = target.password or source.password
 
     @staticmethod
     def _can_merge_input(last: Step, field_key: str) -> bool:
@@ -998,11 +1113,14 @@ class Recorder:
             and last.element is not None
             and last.element.is_editable
             and not last.raw_only
-            and field_key
-            and (ui_field_key(last.element) == field_key)
+            and (not field_key or ui_field_key(last.element) == field_key)
         ):
             # Тап по полю перед вводом склеиваем с вводом: в сырых шагах
             # он остаётся, в пользовательских будет только «В поле ... ввел ...».
+            if element is None:
+                element = replace(last.element)
+            else:
+                self._copy_field_meta(element, last.element)
             last.raw_only = True
         if last is not None and self._can_merge_input(last, field_key):
             if element is not None:

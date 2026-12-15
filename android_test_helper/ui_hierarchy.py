@@ -260,6 +260,16 @@ def field_name(element: UiElement) -> str:
             label = humanize_resource_name(element.resource_short)
             if label:
                 return label
+        mode = element.input_mode
+        mode_names = {
+            "пароль": "Пароль",
+            "email": "Email",
+            "телефон": "Телефон",
+            "число": "Число",
+            "поиск": "Поиск",
+        }
+        if mode in mode_names:
+            return mode_names[mode]
         return element_kind(element)
     label = _clean(element.label)
     if label:
@@ -384,7 +394,13 @@ def input_description(element: UiElement | None, text: str) -> str:
     else:
         field = field_name(element)
         if field and field != element_kind(element):
-            name = f"Ввод текста в поле «{field}»"
+            mode = element.input_mode
+            mode_suffix = (
+                f" (режим: {mode})"
+                if mode != "текст" and field.lower() != mode.lower()
+                else ""
+            )
+            name = f"Ввод текста в поле «{field}»{mode_suffix}"
         else:
             name = "Ввод текста"
         suffix = f" (resource-id: {element.resource_id})" if element.resource_id else ""

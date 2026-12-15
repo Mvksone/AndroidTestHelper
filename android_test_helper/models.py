@@ -198,6 +198,42 @@ class UiElement:
             or "textinput" in class_lower
         )
 
+    @property
+    def input_mode(self) -> str:
+        """Назначение/режим поля ввода по паролю, подсказке и resource-id."""
+        tokens = " ".join(
+            value
+            for value in (self.resource_short, self.hint, self.content_desc)
+            if value
+        ).lower()
+        if self.password or any(
+            token in tokens for token in ("password", "passwd", "pwd", "пароль")
+        ):
+            return "пароль"
+        if any(token in tokens for token in ("email", "e-mail", "mail", "почта")):
+            return "email"
+        if any(token in tokens for token in ("phone", "tel", "телефон")):
+            return "телефон"
+        if any(
+            token in tokens
+            for token in (
+                "number",
+                "numeric",
+                "digit",
+                "otp",
+                "pin",
+                "code",
+                "число",
+                "цифр",
+                "код",
+                "номер",
+            )
+        ):
+            return "число"
+        if any(token in tokens for token in ("search", "поиск")):
+            return "поиск"
+        return "текст"
+
     def contains(self, x: float, y: float) -> bool:
         return self.left <= x <= self.right and self.top <= y <= self.bottom
 
