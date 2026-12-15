@@ -24,6 +24,8 @@ from .screen_context import (
     ScreenTracker,
     activity_short,
     describe_ui_change,
+    fragment_short,
+    parse_logcat_line,
 )
 from .ui_hierarchy import (
     UiSnapshot,
@@ -151,6 +153,10 @@ class Recorder:
         self._events_field_initial_text = ""
         self._ime_buffer = ""
         self._event_known_texts: dict[str, str] = {}
+        self._events_mode_text = ""
+        self._context_lock = threading.Lock()
+        self._context_seq = 0
+        self._context_applied_seq = 0
 
         # --- logcat с момента начала записи ---
         self._logcat_path = self._session_dir / "logcat.txt"
@@ -257,6 +263,9 @@ class Recorder:
         self._ui_failures = 0
         self._tracker.reset()
         self._last_activity_poll = 0.0
+        with self._context_lock:
+            self._context_seq = 0
+            self._context_applied_seq = 0
         self._pending_touch_steps.clear()
         self._pending_click_events.clear()
         self._events_field = None
@@ -265,6 +274,7 @@ class Recorder:
         self._events_field_initial_text = ""
         self._ime_buffer = ""
         self._event_known_texts.clear()
+        self._events_mode_text = ""
         with self._step_lock:
             self._step_pre.clear()
         with self._logcat_lock:
@@ -523,7 +533,9 @@ class Recorder:
                     line = line.decode("utf-8", errors="replace")
                 log_file.write(line if line.endswith("\n") else line + "\n")
                 log_file.flush()
-                self._tracker.feed_logcat(line)
+                event = parse_logcat_line(line, self._package)
+                if event.activity or event.fragment:
+                    self._schedule_context_transition(event)
         except Exception:
             pass
         finally:
@@ -560,6 +572,56 @@ class Recorder:
             self._logcat_proc = None
             self._logcat_thread = None
             self._logcat_file = None
+
+    def _schedule_context_transition(self, event) -> None:
+        current = self._tracker.context()
+        changed = (
+            (event.activity and event.activity != current.activity)
+            or (event.fragment and event.fragment != current.fragment)
+        )
+        if not changed:
+            return
+        self._set_transition_result(event)
+        with self._context_lock:
+            self._context_seq += 1
+            seq = self._context_seq
+
+        def apply_transition(seq: int = seq, event=event) -> None:
+            if self._closed:
+                return
+            with self._context_lock:
+                if seq < self._context_applied_seq:
+                    return
+                self._context_applied_seq = seq
+            self._tracker.apply_event(event)
+
+        timer = threading.Timer(0.5, apply_transition)
+        timer.daemon = True
+        timer.start()
+
+    def _set_transition_result(self, event) -> None:
+        with self._step_lock:
+            action_events = list(self._action_events)
+            steps = list(self._steps)
+        if not action_events:
+            return
+        step_id, moment = action_events[-1]
+        if time.monotonic() - moment > 2.0:
+            return
+        target = next((step for step in steps if id(step) == step_id), None)
+        if (
+            target is None
+            or target.raw_only
+            or target.result
+            or target.action not in ("tap", "long_press", "key")
+        ):
+            return
+        if event.fragment:
+            result = f"открылся фрагмент «{fragment_short(event.fragment)}»"
+        else:
+            result = f"открылась активность «{activity_short(event.activity)}»"
+        with self._step_lock:
+            target.result = result
 
     # ------------------------------------------------------------------ uiautomator events (прототип)
     def _start_ui_events(self) -> None:
@@ -630,6 +692,7 @@ class Recorder:
             if event.event_type in (TYPE_VIEW_CLICKED, TYPE_VIEW_LONG_CLICKED):
                 self._handle_ime_click_event(event)
             return
+        self._track_event_mode_button(event)
         if event.event_type in (TYPE_VIEW_CLICKED, TYPE_VIEW_LONG_CLICKED):
             self._handle_click_event(event, now)
         elif event.event_type == TYPE_VIEW_FOCUSED:
@@ -638,6 +701,22 @@ class Recorder:
             self._handle_text_changed_event(event)
         elif event.event_type == TYPE_WINDOW_STATE_CHANGED:
             self._handle_window_state_event(event, now)
+
+    def _track_event_mode_button(self, event: UiEvent) -> None:
+        """Запомнить состояние кнопки buttonBottomPanel из событий."""
+        element = event.to_element()
+        if element.is_editable:
+            return
+        text = (event.text or event.content_desc or "").strip()
+        if not text or len(text) > 40:
+            return
+        normalized = text.lower().replace(" ", "")
+        if any(
+            marker in normalized
+            for marker in ("selectlist", "input", "другое", "other", "список", "ввод")
+        ):
+            with self._step_lock:
+                self._events_mode_text = text
 
     def _enrich_touch_step(self, step: Step, action: str, element: UiElement) -> None:
         if not element.label and not element.class_name:
@@ -656,6 +735,8 @@ class Recorder:
         if not element.label and not element.class_name:
             return
         if element.is_editable:
+            if self._events_mode_text and not element.mode_text:
+                element.mode_text = self._events_mode_text
             with self._step_lock:
                 field = self._events_field
             same = (
@@ -664,6 +745,7 @@ class Recorder:
                 and field.class_name == element.class_name
                 and field.content_desc.lower() == element.content_desc.lower()
                 and field.password == element.password
+                and field.mode_text == element.mode_text
                 and field.text == element.text
             )
             self._set_event_field(element, force_new=not same)
@@ -742,11 +824,18 @@ class Recorder:
             self._queue.put((step, self._screenshot_delay))
 
     def _set_event_field(self, element: UiElement, force_new: bool = False) -> None:
+        if (
+            element.is_editable
+            and self._events_mode_text
+            and not element.mode_text
+        ):
+            element.mode_text = self._events_mode_text
         identity = (
             element.package,
             element.class_name,
             element.content_desc.lower(),
             element.password,
+            element.mode_text,
         )
         with self._step_lock:
             current = self._events_field
@@ -756,6 +845,7 @@ class Recorder:
                     current.class_name,
                     current.content_desc.lower(),
                     current.password,
+                    current.mode_text,
                 )
                 if current is not None
                 else None
@@ -791,6 +881,8 @@ class Recorder:
         element = event.to_element()
         if not element.is_editable and not event.is_password:
             return
+        if element.is_editable and self._events_mode_text and not element.mode_text:
+            element.mode_text = self._events_mode_text
         with self._step_lock:
             field = self._events_field
         same_identity = (
@@ -799,6 +891,7 @@ class Recorder:
             and field.class_name == element.class_name
             and field.content_desc.lower() == element.content_desc.lower()
             and field.password == element.password
+            and field.mode_text == element.mode_text
         )
         same_text = field is not None and field.text == element.text
         if same_identity and same_text and (element.text or field.text):
@@ -808,6 +901,8 @@ class Recorder:
 
     def _handle_text_changed_event(self, event: UiEvent) -> None:
         element = event.to_element()
+        if element.is_editable and self._events_mode_text and not element.mode_text:
+            element.mode_text = self._events_mode_text
         with self._step_lock:
             field = self._events_field
             same_field = (
@@ -906,6 +1001,8 @@ class Recorder:
         ):
             return
         self._clear_event_field()
+        with self._step_lock:
+            self._events_mode_text = ""
         class_short = event.short_class
         if class_short.lower().endswith("activity"):
             activity = (
@@ -1210,6 +1307,15 @@ class Recorder:
             merge_target.description = input_description(merge_target.element, text)
             self._queue_input_screenshot_locked(merge_target)
             return merge_target
+        if text:
+            late_target = self._find_late_input_merge(field_key, element, text)
+            if late_target is not None:
+                if element is not None:
+                    late_target.element = element
+                late_target.input_text = text
+                late_target.description = input_description(late_target.element, text)
+                self._queue_input_screenshot_locked(late_target)
+                return late_target
         if not text and element is None and not field_key:
             return None
         context = self._tracker.context()
@@ -1248,6 +1354,64 @@ class Recorder:
         if cls._password_text_is_hidden(source, old_text):
             return
         element.hint = old_text
+
+    @staticmethod
+    def _same_field_elements(first: UiElement | None, second: UiElement | None) -> bool:
+        if first is None or second is None:
+            return False
+        if (
+            first.package != second.package
+            or first.class_name != second.class_name
+            or first.content_desc.lower() != second.content_desc.lower()
+            or first.password != second.password
+        ):
+            return False
+        if first.hint and second.hint and first.hint != second.hint:
+            return False
+        if first.mode_text and second.mode_text and first.mode_text != second.mode_text:
+            return False
+        return True
+
+    def _find_late_input_merge(
+        self,
+        field_key: str,
+        element: UiElement | None,
+        text: str,
+    ) -> Step | None:
+        """Найти предыдущий шаг того же поля, если текст пришёл с опозданием.
+
+        Например, IME присылает финальное значение поля уже после нажатия
+        кнопки «INPUT». Такой текст дописывается в предыдущий шаг ввода,
+        чтобы порядок действий оставался правильным.
+        """
+        now = now_local()
+        non_input_seen = 0
+        for candidate in reversed(self._steps):
+            if candidate.raw_only:
+                continue
+            if candidate.action == "input":
+                if not (
+                    (candidate.input_text or "")
+                    and len(text) > len(candidate.input_text)
+                    and text.startswith(candidate.input_text)
+                ):
+                    return None
+                compatible = self._can_merge_input(candidate, field_key) or (
+                    self._same_field_elements(candidate.element, element)
+                )
+                if not compatible:
+                    return None
+                elapsed = (now - candidate.timestamp).total_seconds()
+                if elapsed < 0 or elapsed > 2.5:
+                    return None
+                return candidate
+            non_input_seen += 1
+            if non_input_seen > 1:
+                return None
+            elapsed = (now - candidate.timestamp).total_seconds()
+            if elapsed < 0 or elapsed > 2.5:
+                return None
+        return None
 
     # ------------------------------------------------------------------ определение элементов
     def _is_keyboard_element(self, element: UiElement) -> bool:

@@ -132,6 +132,7 @@ class UiElement:
     checkable: bool = False
     password: bool = False
     editable: bool = False
+    mode_text: str = ""
 
     @property
     def left(self) -> int:
@@ -233,6 +234,20 @@ class UiElement:
         if any(token in tokens for token in ("search", "поиск")):
             return "поиск"
         return "текст"
+
+    @property
+    def field_mode(self) -> str:
+        """Режим поля по кнопке в конце поля (SelectList/Input/другое)."""
+        raw = (self.mode_text or "").strip().lower().replace(" ", "")
+        if raw:
+            if "selectlist" in raw or "список" in raw or "select" in raw:
+                return "список"
+            if "input" in raw or "ввод" in raw:
+                return "ввод"
+            if "other" in raw or "другое" in raw:
+                return "другое"
+            return "другое"
+        return self.input_mode
 
     def contains(self, x: float, y: float) -> bool:
         return self.left <= x <= self.right and self.top <= y <= self.bottom

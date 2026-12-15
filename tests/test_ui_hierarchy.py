@@ -107,6 +107,32 @@ class HumanizeResourceTests(unittest.TestCase):
         ).editable_elements()[0]
         self.assertNotEqual(field_key(first), field_key(second))
 
+    def test_field_mode_uses_button_bottom_panel_state(self) -> None:
+        def snapshot(button_text: str) -> UiSnapshot:
+            return UiSnapshot.from_xml(
+                '<hierarchy><node text="" class="android.widget.FrameLayout" '
+                'package="com.example.app" bounds="[0,0][1080,2400]">'
+                '<node text="" resource-id="com.example.app:id/editTextBottomPanel" '
+                'class="android.widget.EditText" package="com.example.app" '
+                'hint="Поле ввода" bounds="[20,1000][800,1100]" />'
+                f'<node text="{button_text}" '
+                'resource-id="com.example.app:id/buttonBottomPanel" '
+                'class="android.widget.Button" package="com.example.app" '
+                'clickable="true" bounds="[820,1000][1060,1100]" />'
+                "</node></hierarchy>"
+            )
+
+        select_list = snapshot("SelectList").editable_elements()[0]
+        self.assertEqual(select_list.mode_text, "SelectList")
+        self.assertEqual(select_list.field_mode, "список")
+        self.assertEqual(
+            input_description(select_list, "EU"),
+            "Ввод текста в поле «Поле ввода» (режим: список) "
+            "(resource-id: com.example.app:id/editTextBottomPanel): «EU»",
+        )
+        self.assertEqual(snapshot("Input").editable_elements()[0].field_mode, "ввод")
+        self.assertEqual(snapshot("Something").editable_elements()[0].field_mode, "другое")
+
 
 class ParseHierarchyTests(unittest.TestCase):
     def test_parse_elements(self) -> None:

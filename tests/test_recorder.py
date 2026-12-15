@@ -11,6 +11,7 @@ from pathlib import Path
 from android_test_helper.models import DisplayInfo, Step, TouchConfig, UiElement
 from android_test_helper.recorder import Recorder
 from android_test_helper.report import humanize_step
+from android_test_helper.screen_context import parse_logcat_line
 from android_test_helper.ui_hierarchy import field_key as ui_field_key
 
 PNG = b"\x89PNG\r\n\x1a\n" + b"fake-png"
@@ -978,6 +979,139 @@ class RecorderTests(unittest.TestCase):
                 self.assertEqual(
                     humanize_step(step),
                     "В поле «Введите количество» ввел значение «EU»",
+                )
+            finally:
+                recorder.close()
+
+    def test_text_after_button_is_merged_into_previous_input(self) -> None:
+        element = UiElement(
+            package="com.example.app",
+            class_name="android.widget.EditText",
+            resource_id="com.example.app:id/qty",
+            bounds=(0, 0, 100, 100),
+            clickable=True,
+        )
+        button = UiElement(
+            package="com.example.app",
+            class_name="android.widget.Button",
+            text="INPUT",
+            bounds=(0, 100, 100, 200),
+            clickable=True,
+        )
+        key = ui_field_key(element)
+        with tempfile.TemporaryDirectory(prefix="ath_rec_") as tmp:
+            recorder = Recorder(
+                FakeAdb(),
+                "emulator-5554",
+                DISPLAY,
+                TOUCH,
+                screenshot_delay=0.01,
+                temp_root=tmp,
+                package="com.example.app",
+            )
+            try:
+                with recorder._step_lock:
+                    recorder._steps.append(
+                        Step(
+                            "input",
+                            "Ввод",
+                            element=element,
+                            input_text="EUR-000002",
+                            input_field=key,
+                        )
+                    )
+                    recorder._steps.append(Step("tap", "Тап", element=button))
+                    recorder._record_input_locked(
+                        "EUR-00000213", element, key
+                    )
+                steps = recorder.snapshot_steps()
+                inputs = [step for step in steps if step.action == "input"]
+                self.assertEqual(len(inputs), 1)
+                self.assertEqual(inputs[0].input_text, "EUR-00000213")
+                actions = [step.action for step in steps]
+                self.assertEqual(actions, ["input", "tap"])
+            finally:
+                recorder.close()
+
+    def test_events_mode_uses_button_bottom_panel_mode(self) -> None:
+        button_event = (
+            "12-15 13:52:25.100 EventType: TYPE_VIEW_FOCUSED; EventTime: 1; "
+            "PackageName: com.example.app; [ ClassName: android.widget.Button; "
+            "Text: [SelectList]; ContentDescription: null; IsEnabled: true; "
+            "IsPassword: false; ]"
+        )
+        focus_event = (
+            "12-15 13:52:25.200 EventType: TYPE_VIEW_FOCUSED; EventTime: 2; "
+            "PackageName: com.example.app; [ ClassName: android.widget.EditText; "
+            "Text: []; ContentDescription: Поле; IsEnabled: true; "
+            "IsPassword: false; ]"
+        )
+        text_event = (
+            "12-15 13:52:25.300 EventType: TYPE_VIEW_TEXT_CHANGED; EventTime: 3; "
+            "PackageName: com.example.app; [ ClassName: android.widget.EditText; "
+            "Text: [EU]; ContentDescription: Поле; IsEnabled: true; "
+            "IsPassword: false; ]"
+        )
+        with tempfile.TemporaryDirectory(prefix="ath_rec_") as tmp:
+            recorder = Recorder(
+                FakeAdb(),
+                "emulator-5554",
+                DISPLAY,
+                TOUCH,
+                screenshot_delay=0.01,
+                temp_root=tmp,
+                package="com.example.app",
+                ui_mode="events",
+            )
+            try:
+                for line in (button_event, focus_event, text_event):
+                    recorder._handle_ui_event_line(line)
+                step = next(
+                    step
+                    for step in recorder.snapshot_steps()
+                    if step.action == "input"
+                )
+                self.assertEqual(step.element.mode_text, "SelectList")
+                self.assertEqual(
+                    humanize_step(step),
+                    "В поле «Поле» (режим: список) ввел значение «EU»",
+                )
+            finally:
+                recorder.close()
+
+    def test_fragment_transition_updates_context_after_action(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="ath_rec_") as tmp:
+            recorder = Recorder(
+                FakeAdb(),
+                "emulator-5554",
+                DISPLAY,
+                TOUCH,
+                screenshot_delay=0.01,
+                temp_root=tmp,
+                package="com.example.app",
+                ui_mode="events",
+            )
+            try:
+                step = Step("tap", "Тап")
+                recorder._steps.append(step)
+                recorder._action_events.append((id(step), time.monotonic()))
+                event = parse_logcat_line(
+                    "12-15 13:52:25.000 100 200 D FragmentManager: show NextFragment",
+                    "com.example.app",
+                )
+                recorder._schedule_context_transition(event)
+                self.assertEqual(
+                    recorder.snapshot_steps()[0].result,
+                    "открылся фрагмент «NextFragment»",
+                )
+                self.assertNotEqual(
+                    recorder._tracker.context().fragment, "NextFragment"
+                )
+                self.assertTrue(
+                    wait_until(
+                        lambda: recorder._tracker.context().fragment
+                        == "NextFragment"
+                    )
                 )
             finally:
                 recorder.close()

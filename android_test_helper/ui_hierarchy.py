@@ -168,7 +168,66 @@ def parse_ui_elements(xml_text: str) -> list[UiElement]:
     elements = _parse_with_elementtree(xml)
     if elements is None:
         elements = _parse_with_regex(xml)
-    return [element for element in elements if element.width > 0 and element.height > 0]
+    result = [element for element in elements if element.width > 0 and element.height > 0]
+    _attach_mode_buttons(result)
+    return result
+
+
+def _attach_mode_buttons(elements: list[UiElement]) -> None:
+    """Связать поле editTextBottomPanel с состоянием кнопки buttonBottomPanel.
+
+    Кнопка в конце поля показывает режим поля: ``SelectList``, ``Input`` или
+    другое значение. Оно сохраняется в ``UiElement.mode_text``.
+    """
+    mode_buttons: list[tuple[UiElement, str]] = []
+    for element in elements:
+        resource = (element.resource_short or "").lower()
+        if "buttonbottompanel" not in resource and not (
+            "button" in resource and "bottompanel" in resource
+        ):
+            continue
+        label = element.label
+        if not label:
+            inner_labels = [
+                inner.label
+                for inner in elements
+                if inner is not element
+                and inner.label
+                and not inner.is_editable
+                and inner.left >= element.left
+                and inner.top >= element.top
+                and inner.right <= element.right
+                and inner.bottom <= element.bottom
+            ]
+            label = inner_labels[0] if inner_labels else ""
+        if label:
+            mode_buttons.append((element, label))
+    if not mode_buttons:
+        return
+    for element in elements:
+        if not element.is_editable:
+            continue
+        resource = (element.resource_short or "").lower()
+        candidates = mode_buttons
+        if "edittextbottompanel" in resource:
+            specific = [
+                item
+                for item in mode_buttons
+                if "buttonbottompanel" in (item[0].resource_short or "").lower()
+            ]
+            if specific:
+                candidates = specific
+
+        def distance(item: tuple[UiElement, str]) -> int:
+            button = item[0]
+            return abs(
+                (button.top + button.bottom) // 2 - (element.top + element.bottom) // 2
+            ) + abs(
+                (button.left + button.right) // 2 - (element.left + element.right) // 2
+            )
+
+        _, label = min(candidates, key=distance)
+        element.mode_text = label
 
 
 def element_key(element: UiElement) -> str:
@@ -184,7 +243,8 @@ def field_key(element: UiElement) -> str:
     """Ключ поля ввода, не зависящий от изменения его границ (например, при клавиатуре)."""
     base = (
         f"{element.package}|{element.class_name}|{element.resource_id}|"
-        f"{element.hint}|{element.content_desc}|{element.input_mode}"
+        f"{element.hint}|{element.content_desc}|{element.input_mode}|"
+        f"{element.field_mode}|{element.mode_text}"
     )
     if element.resource_id:
         return base
@@ -398,7 +458,7 @@ def input_description(element: UiElement | None, text: str) -> str:
     else:
         field = field_name(element)
         if field and field != element_kind(element):
-            mode = element.input_mode
+            mode = element.field_mode
             mode_suffix = (
                 f" (режим: {mode})"
                 if mode != "текст" and field.lower() != mode.lower()
