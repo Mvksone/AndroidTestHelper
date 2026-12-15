@@ -1,0 +1,924 @@
+"""Фоновая запись шагов из getevent со скриншотами после каждого действия.
+
+Помимо координат касаний, запись определяет элементы интерфейса через
+``uiautomator dump`` и фиксирует ввод текста (как с экранной, так и с
+аппаратной клавиатуры).
+"""
+
+from __future__ import annotations
+
+import queue
+import shutil
+import tempfile
+import threading
+import time
+from collections import deque
+from dataclasses import replace
+from pathlib import Path
+
+from .adb_client import AdbClient
+from .event_parser import Gesture, GetEventParser
+from .models import DisplayInfo, Step, TouchConfig, UiElement, now_local
+from .screen_context import (
+    ScreenContext,
+    ScreenTracker,
+    describe_ui_change,
+)
+from .ui_hierarchy import (
+    UiSnapshot,
+    describe_element,
+    element_key,
+    field_key as ui_field_key,
+    input_description,
+)
+from .utils import plural_ru
+
+_ERROR_MARKERS = (
+    "permission denied",
+    "operation not permitted",
+    "inaccessible",
+    "no such file",
+    "not found",
+    "getevent:",
+)
+
+# Пакеты/классы клавиатур: тапы по ним не являются шагами сценария,
+# вместо них фиксируется ввод текста в активное поле.
+_KEYBOARD_PACKAGE_MARKERS = (
+    "inputmethod",
+    "keyboard",
+    "gboard",
+    "honeyboard",
+    "swiftkey",
+)
+
+
+class Recorder:
+    """Записывает шаги и складывает скриншоты во временную папку сессии."""
+
+    _SENTINEL = object()
+
+    def __init__(
+        self,
+        client: AdbClient,
+        serial: str,
+        display: DisplayInfo,
+        touch: TouchConfig | None,
+        screenshot_delay: float = 0.45,
+        temp_root: str | Path | None = None,
+        package: str = "",
+        ui_enabled: bool = True,
+        ui_poll_interval: float = 0.7,
+    ) -> None:
+        self._client = client
+        self._serial = serial
+        self._display = display
+        self._touch = touch
+        self._screenshot_delay = max(0.0, screenshot_delay)
+        self._package = (package or "").strip()
+        self._ui_enabled = ui_enabled
+        self._ui_poll_interval = max(0.05, float(ui_poll_interval))
+        self._session_dir = Path(tempfile.mkdtemp(prefix="ath_", dir=str(temp_root) if temp_root else None))
+        self._steps: list[Step] = []
+        self._step_lock = threading.RLock()
+        self._queue: queue.Queue = queue.Queue()
+        self._worker: threading.Thread | None = None
+        self._reader: threading.Thread | None = None
+        self._proc = None
+        self._parser = GetEventParser(display, touch)
+        self._stop_event = threading.Event()
+        self._ui_stop = threading.Event()
+        self._closing_event = threading.Event()
+        self._recording = False
+        self._closed = False
+        self._closing = False
+        self._error: str | None = None
+        self._diagnostic = ""
+        self._counter = 0
+        self._started_monotonic: float | None = None
+        self._last_screenshot_error: str | None = None
+
+        # --- работа с интерфейсом и вводом текста ---
+        self._ui_dump = self._find_ui_dumper(client)
+        self._activity_fetcher = self._find_activity_fetcher(client)
+        self._activity_poll_interval = 3.0
+        self._last_activity_poll = 0.0
+        self._tracker = ScreenTracker(self._package)
+        self._step_pre: dict[int, tuple[UiSnapshot | None, ScreenContext, float]] = {}
+        self._ui_lock = threading.Lock()
+        self._snapshot_lock = threading.Lock()
+        self._ui_snapshot: UiSnapshot | None = None
+        self._ui_snapshot_time = 0.0
+        self._snapshot_history: deque[tuple[float, UiSnapshot, ScreenContext]] = deque(maxlen=60)
+        self._action_events: list[tuple[int, float]] = []
+        self._ui_thread: threading.Thread | None = None
+        self._ui_failures = 0
+        self._last_input_check = 0.0
+        self._known_texts: dict[tuple, str] = {}
+        self._inputs_initialized = False
+        self._pending_shot_ids: set[int] = set()
+
+        # --- logcat с момента начала записи ---
+        self._logcat_path = self._session_dir / "logcat.txt"
+        self._logcat_starter = self._find_logcat_starter(client)
+        self._logcat_proc = None
+        self._logcat_thread: threading.Thread | None = None
+        self._logcat_file = None
+        self._logcat_started = False
+        self._logcat_lock = threading.Lock()
+
+    @staticmethod
+    def _find_ui_dumper(client):
+        for name in ("dump_ui_hierarchy", "get_ui_hierarchy", "dump_ui"):
+            method = getattr(client, name, None)
+            if callable(method):
+                return method
+        return None
+
+    @staticmethod
+    def _find_logcat_starter(client):
+        for name in ("start_logcat", "start_logcat_stream"):
+            method = getattr(client, name, None)
+            if callable(method):
+                return method
+        return None
+
+    @staticmethod
+    def _find_activity_fetcher(client):
+        for name in ("get_foreground_activity", "get_current_activity"):
+            method = getattr(client, name, None)
+            if callable(method):
+                return method
+        return None
+
+    # ------------------------------------------------------------------ свойства
+    @property
+    def session_dir(self) -> Path:
+        return self._session_dir
+
+    @property
+    def error(self) -> str | None:
+        return self._error
+
+    @property
+    def is_recording(self) -> bool:
+        return self._recording
+
+    @property
+    def started_monotonic(self) -> float | None:
+        return self._started_monotonic
+
+    @property
+    def last_screenshot_error(self) -> str | None:
+        return self._last_screenshot_error
+
+    @property
+    def logcat_path(self) -> Path | None:
+        """Файл с logcat текущей сессии (если захват был доступен)."""
+        if not self._logcat_started or not self._logcat_path.is_file():
+            return None
+        return self._logcat_path
+
+    def elapsed_seconds(self) -> float:
+        if self._started_monotonic is None:
+            return 0.0
+        return max(0.0, time.monotonic() - self._started_monotonic)
+
+    def step_count(self) -> int:
+        with self._step_lock:
+            return len(self._steps)
+
+    def snapshot_steps(self) -> list[Step]:
+        with self._step_lock:
+            return [replace(step) for step in self._steps]
+
+    # ------------------------------------------------------------------ запуск и остановка
+    def start(self) -> None:
+        if self._closed:
+            raise RuntimeError("Сессия записи уже закрыта.")
+        if self._recording:
+            return
+        self._stop_event.clear()
+        self._error = None
+        self._diagnostic = ""
+        self._parser = GetEventParser(self._display, self._touch)
+        with self._snapshot_lock:
+            self._ui_snapshot = None
+            self._ui_snapshot_time = 0.0
+            self._snapshot_history.clear()
+        with self._step_lock:
+            self._known_texts = {}
+            self._inputs_initialized = False
+            self._last_input_check = 0.0
+            self._pending_shot_ids.clear()
+            self._action_events.clear()
+        self._ui_failures = 0
+        self._tracker.reset()
+        self._last_activity_poll = 0.0
+        with self._step_lock:
+            self._step_pre.clear()
+        with self._logcat_lock:
+            self._logcat_started = False
+            try:
+                self._logcat_path.unlink()
+            except OSError:
+                pass
+        proc = self._client.start_getevent(self._serial)
+        if getattr(proc, "stdout", None) is None:
+            try:
+                proc.kill()
+            except Exception:
+                pass
+            raise RuntimeError("Не удалось открыть поток событий getevent.")
+        self._proc = proc
+        self._started_monotonic = time.monotonic()
+        self._recording = True
+        self._start_logcat()
+        if self._ui_enabled and self._ui_dump is not None:
+            # Первый снимок берём сразу, чтобы к первому касанию уже была
+            # известна иерархия интерфейса и исходный текст полей ввода.
+            initial = self._fetch_snapshot()
+            if initial is not None:
+                self._tracker.update_from_ui(initial, self._display)
+                self._store_snapshot(initial)
+                self._process_snapshot_for_input(initial, time.monotonic())
+            self._refresh_activity()
+            self._last_activity_poll = time.monotonic()
+        self._reader = threading.Thread(target=self._read_loop, name="ath-event-reader", daemon=True)
+        self._reader.start()
+        if self._ui_enabled and self._ui_dump is not None:
+            self._ui_stop = threading.Event()
+            has_initial = self._latest_snapshot()[0] is not None
+            self._ui_thread = threading.Thread(
+                target=self._ui_loop,
+                args=(has_initial, self._ui_stop),
+                name="ath-ui-monitor",
+                daemon=True,
+            )
+            self._ui_thread.start()
+        if self._worker is None or not self._worker.is_alive():
+            self._worker = threading.Thread(target=self._worker_loop, name="ath-screenshot-worker", daemon=True)
+            self._worker.start()
+
+    def stop(self) -> None:
+        self._stop_event.set()
+        self._ui_stop.set()
+        self._stop_logcat()
+        proc = self._proc
+        if proc is not None and proc.poll() is None:
+            try:
+                proc.terminate()
+            except Exception:
+                pass
+        reader = self._reader
+        if reader is threading.current_thread():
+            reader = None
+        if reader is not None and reader.is_alive():
+            reader.join(timeout=2.0)
+        if proc is not None and proc.poll() is None:
+            try:
+                proc.kill()
+            except Exception:
+                pass
+        if reader is not None and reader.is_alive():
+            reader.join(timeout=1.0)
+        self._recording = False
+        ui_thread = self._ui_thread
+        if ui_thread is threading.current_thread():
+            ui_thread = None
+        if ui_thread is not None and ui_thread.is_alive():
+            ui_thread.join(timeout=2.0)
+
+    def close(self) -> None:
+        if self._closed:
+            return
+        self._closed = True
+        self.stop()
+        self._closing = True
+        self._closing_event.set()
+        worker = self._worker
+        if worker is not None and worker.is_alive():
+            self._queue.put(self._SENTINEL)
+            worker.join(timeout=3.0)
+        shutil.rmtree(self._session_dir, ignore_errors=True)
+
+    def wait_for_screenshots(self, timeout: float = 30.0) -> None:
+        """Дождаться обработки очереди скриншотов (для экспорта)."""
+        worker = self._worker
+        if worker is None or not worker.is_alive():
+            return
+        deadline = time.monotonic() + timeout
+        while self._queue.unfinished_tasks > 0 and time.monotonic() < deadline:
+            if not worker.is_alive():
+                break
+            time.sleep(0.02)
+
+    # ------------------------------------------------------------------ шаги
+    def add_manual_step(self, description: str, with_screenshot: bool = True) -> tuple[Step, str | None]:
+        if self._closed:
+            raise RuntimeError("Сессия записи уже закрыта.")
+        text = (description or "").strip()
+        if not text:
+            raise ValueError("Описание шага не может быть пустым.")
+        screenshot_path: str | None = None
+        screenshot_error: str | None = None
+        if with_screenshot:
+            try:
+                screenshot_path = self._capture_screenshot("manual")
+            except Exception as exc:  # ошибка скриншота не должна терять шаг
+                screenshot_error = str(exc)
+        context = self._tracker.context()
+        step = Step(
+            action="manual",
+            description=text,
+            timestamp=now_local(),
+            screenshot_path=screenshot_path,
+            screen_title=context.title,
+            activity=context.activity,
+            fragment=context.fragment,
+        )
+        with self._step_lock:
+            self._steps.append(step)
+        return step, screenshot_error
+
+    def _append_gesture(self, gesture: Gesture) -> None:
+        if gesture.action == "input":
+            self._handle_hardware_text(gesture)
+            return
+        if gesture.action == "tab":
+            # Tab меняет фокус, а не совершает действие: обновляем снимок
+            # интерфейса, чтобы следующий ввод попал в правильное поле.
+            self._request_ui_refresh()
+            return
+        snapshot, _ = self._latest_snapshot()
+        context = self._tracker.context()
+        if gesture.action in ("tap", "long_press", "swipe", "multi"):
+            resolved = self._describe_gesture(gesture, snapshot) if snapshot is not None else None
+            if resolved is not None:
+                description, element = resolved
+                raw_only = False
+            elif snapshot is not None and self._is_keyboard_gesture(gesture, snapshot):
+                # Нажатие по клавише экранной клавиатуры — это ввод текста,
+                # а не отдельный шаг.
+                return
+            else:
+                # Касание без элемента интерфейса: видно только в сырых шагах.
+                description = gesture.description
+                element = None
+                raw_only = True
+            step = Step(
+                action=gesture.action,
+                description=description,
+                timestamp=now_local(),
+                element=element,
+                raw_only=raw_only,
+                screen_title=context.title,
+                activity=context.activity,
+                fragment=context.fragment,
+            )
+        else:
+            step = Step(
+                action=gesture.action,
+                description=gesture.description,
+                timestamp=now_local(),
+                screen_title=context.title,
+                activity=context.activity,
+                fragment=context.fragment,
+            )
+        action_time = time.monotonic()
+        with self._step_lock:
+            self._steps.append(step)
+            self._action_events.append((id(step), action_time))
+            self._step_pre[id(step)] = (snapshot, context, action_time)
+        self._queue.put((step, self._screenshot_delay))
+
+    def _handle_hardware_text(self, gesture: Gesture) -> None:
+        snapshot, _ = self._latest_snapshot()
+        element = snapshot.focused_editable() if snapshot is not None else None
+        field_key = ui_field_key(element) if element is not None else ""
+        with self._step_lock:
+            self._record_input_locked(gesture.text, element, field_key)
+
+    def _capture_screenshot(self, prefix: str) -> str:
+        png = self._client.screencap_png(self._serial)
+        with self._step_lock:
+            self._counter += 1
+            index = self._counter
+        path = self._session_dir / f"{prefix}-{index:03d}.png"
+        path.write_bytes(png)
+        return str(path)
+
+    # ------------------------------------------------------------------ logcat
+    def _start_logcat(self) -> None:
+        if self._logcat_starter is None:
+            return
+        try:
+            proc = self._logcat_starter(self._serial)
+        except Exception:
+            return
+        if proc is None:
+            return
+        stream = getattr(proc, "stdout", None)
+        try:
+            log_file = open(self._logcat_path, "w", encoding="utf-8", newline="\n")
+        except OSError:
+            try:
+                proc.kill()
+            except Exception:
+                pass
+            return
+        with self._logcat_lock:
+            self._logcat_proc = proc
+            self._logcat_file = log_file
+            self._logcat_started = True
+            self._logcat_thread = threading.Thread(
+                target=self._logcat_loop,
+                args=(stream, log_file),
+                name="ath-logcat-reader",
+                daemon=True,
+            )
+            self._logcat_thread.start()
+
+    def _logcat_loop(self, stream, log_file) -> None:
+        try:
+            if stream is None:
+                return
+            for line in stream:
+                if self._stop_event.is_set():
+                    break
+                if isinstance(line, bytes):
+                    line = line.decode("utf-8", errors="replace")
+                log_file.write(line if line.endswith("\n") else line + "\n")
+                log_file.flush()
+                self._tracker.feed_logcat(line)
+        except Exception:
+            pass
+        finally:
+            try:
+                log_file.flush()
+            except Exception:
+                pass
+
+    def _stop_logcat(self) -> None:
+        with self._logcat_lock:
+            proc = self._logcat_proc
+            thread = self._logcat_thread
+            log_file = self._logcat_file
+        if proc is not None and proc.poll() is None:
+            try:
+                proc.terminate()
+            except Exception:
+                pass
+        if thread is not None and thread is not threading.current_thread() and thread.is_alive():
+            thread.join(timeout=1.5)
+        if proc is not None and proc.poll() is None:
+            try:
+                proc.kill()
+            except Exception:
+                pass
+        if thread is not None and thread is not threading.current_thread() and thread.is_alive():
+            thread.join(timeout=1.0)
+        if log_file is not None:
+            try:
+                log_file.close()
+            except Exception:
+                pass
+        with self._logcat_lock:
+            self._logcat_proc = None
+            self._logcat_thread = None
+            self._logcat_file = None
+
+    # ------------------------------------------------------------------ снимки интерфейса
+    def _fetch_snapshot(self) -> UiSnapshot | None:
+        if self._ui_dump is None:
+            return None
+        try:
+            with self._ui_lock:
+                xml = self._ui_dump(self._serial)
+        except Exception:
+            return None
+        if not isinstance(xml, str) or not xml.strip():
+            return None
+        snapshot = UiSnapshot.from_xml(xml)
+        if snapshot.is_empty:
+            return None
+        return snapshot
+
+    def _store_snapshot(self, snapshot: UiSnapshot) -> None:
+        now = time.monotonic()
+        context = self._tracker.context()
+        with self._snapshot_lock:
+            self._ui_snapshot = snapshot
+            self._ui_snapshot_time = now
+            self._snapshot_history.append((now, snapshot, context))
+
+    def _latest_snapshot(self) -> tuple[UiSnapshot | None, float]:
+        with self._snapshot_lock:
+            return self._ui_snapshot, self._ui_snapshot_time
+
+    def _request_ui_refresh(self) -> None:
+        if not (self._recording and self._ui_enabled and self._ui_dump is not None):
+            return
+        threading.Thread(
+            target=self._poll_ui_once,
+            name="ath-ui-refresh",
+            daemon=True,
+        ).start()
+
+    def _record_action(self, step: Step, moment: float) -> None:
+        with self._step_lock:
+            self._action_events.append((id(step), moment))
+
+    def _next_action_time(self, step_id: int, action_time: float) -> float | None:
+        with self._step_lock:
+            events = list(self._action_events)
+        for index, (other_id, moment) in enumerate(events):
+            if other_id == step_id and moment == action_time:
+                if index + 1 < len(events):
+                    return events[index + 1][1]
+                return None
+        times = [
+            moment
+            for other_id, moment in events
+            if other_id != step_id and moment > action_time
+        ]
+        return min(times) if times else None
+
+    def _history_snapshot(
+        self, start: float, deadline: float | None
+    ) -> tuple[float, UiSnapshot, ScreenContext] | None:
+        with self._snapshot_lock:
+            candidates = [
+                entry
+                for entry in self._snapshot_history
+                if entry[0] > start
+                and (deadline is None or entry[0] <= deadline)
+            ]
+        if not candidates:
+            return None
+        return max(candidates, key=lambda entry: entry[0])
+
+    def _refresh_activity(self) -> None:
+        fetcher = self._activity_fetcher
+        if fetcher is None:
+            return
+        try:
+            try:
+                activity = fetcher(self._serial, self._package)
+            except TypeError:
+                activity = fetcher(self._serial)
+        except Exception:
+            return
+        if isinstance(activity, str) and activity:
+            self._tracker.set_activity(activity)
+
+    def _context_kwargs(self) -> dict:
+        context = self._tracker.context()
+        return {
+            "screen_title": context.title,
+            "activity": context.activity,
+            "fragment": context.fragment,
+        }
+
+    def _is_keyboard_gesture(self, gesture: Gesture, snapshot: UiSnapshot) -> bool:
+        action = gesture.action
+        if action in ("tap", "long_press"):
+            if gesture.start is None:
+                return False
+            x, y = gesture.start
+            element = snapshot.find_at(x, y)
+            return self._looks_like_keyboard_tap(snapshot, x, y, element)
+        if action in ("swipe", "multi"):
+            if gesture.start is None:
+                return False
+            x, y = gesture.start
+            element = snapshot.find_at(x, y)
+            return self._looks_like_keyboard_tap(snapshot, x, y, element)
+        return False
+
+    def _ui_loop(self, delay_first: bool = False, stop_event: threading.Event | None = None) -> None:
+        stop = stop_event or self._ui_stop
+        if delay_first and stop.wait(self._ui_poll_interval):
+            return
+        while not stop.is_set():
+            self._poll_ui_once()
+            interval = self._ui_poll_interval
+            if self._ui_failures >= 3:
+                interval = max(interval, 2.0)
+            if stop.wait(interval):
+                break
+
+    def _poll_ui_once(self) -> None:
+        snapshot = self._fetch_snapshot()
+        if snapshot is not None:
+            self._ui_failures = 0
+            self._tracker.update_from_ui(snapshot, self._display)
+            self._store_snapshot(snapshot)
+            self._process_snapshot_for_input(snapshot, time.monotonic())
+        else:
+            self._ui_failures += 1
+        now = time.monotonic()
+        if (
+            self._activity_fetcher is not None
+            and now - self._last_activity_poll >= self._activity_poll_interval
+        ):
+            self._last_activity_poll = now
+            self._refresh_activity()
+
+    def _process_snapshot_for_input(self, snapshot: UiSnapshot, moment: float) -> None:
+        if not self._recording or self._stop_event.is_set():
+            return
+        editable = snapshot.editable_elements()
+        entries: dict[str, UiElement] = {}
+        for element in editable:
+            entries[ui_field_key(element)] = element
+        with self._step_lock:
+            if moment < self._last_input_check:
+                return
+            self._last_input_check = moment
+            if not self._inputs_initialized:
+                self._known_texts = {key: element.text for key, element in entries.items()}
+                self._inputs_initialized = True
+                return
+            for key, element in entries.items():
+                if key not in self._known_texts:
+                    continue
+                if element.text != self._known_texts[key]:
+                    if not self._password_text_is_hidden(element, element.text):
+                        self._record_input_locked(element.text, element, key)
+            self._known_texts = {key: element.text for key, element in entries.items()}
+
+    @staticmethod
+    def _password_text_is_hidden(element: UiElement, text: str) -> bool:
+        """UI-иерархия может отдавать пароль пустым или точками — это не значение."""
+        if not element.password:
+            return False
+        stripped = (text or "").strip()
+        if not stripped:
+            return True
+        return all(char in "•●·*▪" for char in stripped)
+
+    @staticmethod
+    def _can_merge_input(last: Step, field_key: str) -> bool:
+        if last.action != "input":
+            return False
+        if field_key and last.input_field and field_key != last.input_field:
+            return False
+        return True
+
+    def _queue_input_screenshot_locked(self, step: Step) -> None:
+        step_id = id(step)
+        if step_id in self._pending_shot_ids:
+            return
+        self._pending_shot_ids.add(step_id)
+        self._queue.put((step, self._screenshot_delay))
+
+    def _record_input_locked(self, text: str, element: UiElement | None, field_key: str) -> Step | None:
+        last = self._steps[-1] if self._steps else None
+        if (
+            last is not None
+            and last.action in ("tap", "long_press")
+            and last.element is not None
+            and last.element.is_editable
+            and not last.raw_only
+            and field_key
+            and (ui_field_key(last.element) == field_key)
+        ):
+            # Тап по полю перед вводом склеиваем с вводом: в сырых шагах
+            # он остаётся, в пользовательских будет только «В поле ... ввел ...».
+            last.raw_only = True
+        if last is not None and self._can_merge_input(last, field_key):
+            if element is not None:
+                last.element = element
+            if field_key:
+                last.input_field = field_key
+            last.input_text = text
+            last.timestamp = now_local()
+            last.description = input_description(last.element, text)
+            self._queue_input_screenshot_locked(last)
+            return last
+        if not text and element is None and not field_key:
+            return None
+        context = self._tracker.context()
+        action_time = time.monotonic()
+        step = Step(
+            action="input",
+            description=input_description(element, text),
+            timestamp=now_local(),
+            element=element,
+            input_text=text,
+            input_field=field_key or "",
+            screen_title=context.title,
+            activity=context.activity,
+            fragment=context.fragment,
+        )
+        self._steps.append(step)
+        self._action_events.append((id(step), action_time))
+        self._queue_input_screenshot_locked(step)
+        return step
+
+    # ------------------------------------------------------------------ определение элементов
+    def _is_keyboard_element(self, element: UiElement) -> bool:
+        package = (element.package or "").lower()
+        if self._package and package and package == self._package.lower():
+            return False
+        if any(marker in package for marker in _KEYBOARD_PACKAGE_MARKERS):
+            return True
+        class_name = (element.class_name or "").lower()
+        if "keyboard" in class_name or "inputmethodservice" in class_name:
+            return True
+        return False
+
+    def _looks_like_keyboard_tap(self, snapshot: UiSnapshot, x: int, y: int, element: UiElement | None) -> bool:
+        if element is not None and self._is_keyboard_element(element):
+            return True
+        focused = snapshot.focused_editable()
+        if focused is None:
+            return False
+        # Клавиатура обычно занимает нижнюю часть экрана. Если под пальцем
+        # нет интерактивного элемента приложения — это нажатие по клавише.
+        if y < self._display.height * 0.55:
+            return False
+        if element is None:
+            return True
+        return not element.clickable and not element.is_editable
+
+    @staticmethod
+    def _duration_text(duration: float) -> str:
+        return f"{duration:.1f}".replace(".", ",")
+
+    def _describe_gesture(
+        self, gesture: Gesture, snapshot: UiSnapshot
+    ) -> tuple[str, UiElement] | None:
+        """Описание касания по элементу интерфейса или ``None``, если его нет."""
+        action = gesture.action
+        if action in ("tap", "long_press"):
+            if gesture.start is None:
+                return None
+            x, y = gesture.start
+            element = snapshot.find_at(x, y)
+            if self._looks_like_keyboard_tap(snapshot, x, y, element):
+                return None
+            if element is None:
+                # Касание без элемента интерфейса не несёт смысловой нагрузки —
+                # координатный шаг не записываем.
+                return None
+            if action == "tap":
+                description = f"Тап: {describe_element(element)}"
+            else:
+                description = f"Долгое нажатие: {describe_element(element)}"
+                if gesture.duration > 0:
+                    description += f", {self._duration_text(gesture.duration)} с"
+            return description, element
+
+        if action == "swipe":
+            if gesture.start is None or gesture.end is None:
+                return None
+            start_x, start_y = gesture.start
+            end_x, end_y = gesture.end
+            start_element = snapshot.find_at(start_x, start_y)
+            end_element = snapshot.find_at(end_x, end_y)
+            if self._looks_like_keyboard_tap(snapshot, start_x, start_y, start_element):
+                return None
+            scrollable = snapshot.find_scrollable_containing(start_x, start_y, end_x, end_y)
+            element: UiElement | None = None
+            if scrollable is not None:
+                element = scrollable
+                description = f"Свайп (прокрутка): {describe_element(scrollable)}"
+            elif start_element is not None and end_element is not None:
+                element = start_element
+                if element_key(start_element) == element_key(end_element):
+                    description = f"Свайп: {describe_element(start_element)}"
+                else:
+                    description = (
+                        f"Свайп: {describe_element(start_element)} → "
+                        f"{describe_element(end_element)}"
+                    )
+            elif start_element is not None:
+                element = start_element
+                description = f"Свайп: {describe_element(start_element)}"
+            elif end_element is not None:
+                element = end_element
+                description = f"Свайп до: {describe_element(end_element)}"
+            else:
+                return None
+            return description, element
+
+        if action == "multi":
+            if gesture.start is None:
+                return None
+            element = snapshot.find_at(*gesture.start)
+            if element is not None and self._looks_like_keyboard_tap(
+                snapshot, gesture.start[0], gesture.start[1], element
+            ):
+                return None
+            if element is None:
+                return None
+            word = plural_ru(gesture.fingers, "палец", "пальца", "пальцев")
+            description = (
+                f"Мультитач ({gesture.fingers} {word}): {describe_element(element)}"
+            )
+            return description, element
+        return None
+
+    # ------------------------------------------------------------------ потоки
+    def _analyze_step_result(
+        self,
+        step: Step,
+        pre_snapshot: UiSnapshot | None,
+        pre_context: ScreenContext,
+        action_time: float,
+    ) -> None:
+        if self._stop_event.is_set():
+            return
+        deadline = self._next_action_time(id(step), action_time)
+        entry = self._history_snapshot(action_time, deadline)
+        if entry is None:
+            if deadline is not None:
+                # Следующее действие уже произошло, а снимок после текущего
+                # не успел появиться. Приписывать изменение экрана этому шагу
+                # было бы ошибкой.
+                return
+            if not (self._ui_enabled and self._ui_dump is not None):
+                return
+            fetched = self._fetch_snapshot()
+            if fetched is None:
+                return
+            self._tracker.update_from_ui(fetched, self._display)
+            self._store_snapshot(fetched)
+            self._process_snapshot_for_input(fetched, time.monotonic())
+            if self._next_action_time(id(step), action_time) is not None:
+                return
+            entry = self._history_snapshot(action_time, None)
+            if entry is None:
+                return
+        _, post_snapshot, post_context = entry
+        if post_snapshot is None:
+            return
+        result = describe_ui_change(
+            pre_snapshot, post_snapshot, pre_context, post_context
+        )
+        if result:
+            with self._step_lock:
+                step.result = result
+
+    def _read_loop(self) -> None:
+        try:
+            stream = self._proc.stdout
+            if stream is None:
+                raise RuntimeError("Поток событий недоступен.")
+            for raw_line in stream:
+                if self._stop_event.is_set():
+                    break
+                line = raw_line.strip()
+                if not line:
+                    continue
+                gestures = self._parser.feed(line)
+                if gestures:
+                    for gesture in gestures:
+                        self._append_gesture(gesture)
+                else:
+                    lower = line.lower()
+                    if any(marker in lower for marker in _ERROR_MARKERS):
+                        self._diagnostic = line
+        except Exception as exc:  # pragma: no cover - защита от неожиданного обрыва
+            if not self._stop_event.is_set():
+                self._error = f"Ошибка чтения событий getevent: {exc}"
+        finally:
+            stopped_by_user = self._stop_event.is_set()
+            self._recording = False
+            if not stopped_by_user and not self._error:
+                if self._diagnostic:
+                    self._error = f"Поток событий getevent завершился: {self._diagnostic}"
+                else:
+                    self._error = "Поток событий getevent завершился неожиданно. Проверьте подключение эмулятора."
+
+    def _worker_loop(self) -> None:
+        while True:
+            item = self._queue.get()
+            try:
+                if item is self._SENTINEL:
+                    return
+                step, delay = item
+                if self._closing:
+                    continue
+                if delay > 0 and self._closing_event.wait(delay):
+                    continue
+                if self._closing:
+                    continue
+                with self._step_lock:
+                    pre = self._step_pre.pop(id(step), None)
+                try:
+                    path = self._capture_screenshot("step")
+                except Exception as exc:
+                    self._last_screenshot_error = str(exc)
+                else:
+                    with self._step_lock:
+                        step.screenshot_path = path
+                finally:
+                    with self._step_lock:
+                        self._pending_shot_ids.discard(id(step))
+                if pre is not None and not self._closing:
+                    self._analyze_step_result(step, pre[0], pre[1], pre[2])
+            finally:
+                self._queue.task_done()

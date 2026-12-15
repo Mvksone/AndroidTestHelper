@@ -1,0 +1,317 @@
+"""Сквозной тест GUI: подключение (fake adb) → запись → экспорт."""
+
+from __future__ import annotations
+
+import os
+import tempfile
+import threading
+import time
+import tkinter as tk
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+from android_test_helper.config import AppConfig, save_config
+from android_test_helper.gui import AndroidTestHelperApp
+from android_test_helper.models import (
+    AndroidInfo,
+    AppInfo,
+    Device,
+    DisplayInfo,
+    GitInfo,
+    TouchConfig,
+)
+
+PNG = b"\x89PNG\r\n\x1a\n" + b"fake-png"
+UI_XML = (
+    "<?xml version='1.0' encoding='UTF-8' standalone='yes' ?>"
+    '<hierarchy rotation="0"><node index="0" text="" resource-id="" '
+    'class="android.widget.FrameLayout" package="com.example.app" '
+    'bounds="[0,0][1080,2400]">'
+    '<node index="0" text="Вход" resource-id="com.example.app:id/title" '
+    'class="android.widget.TextView" package="com.example.app" '
+    'bounds="[40,100][900,180]" />'
+    '<node index="1" text="Войти" resource-id="com.example.app:id/login_button" '
+    'class="android.widget.Button" package="com.example.app" clickable="true" '
+    'focusable="true" bounds="[100,1000][980,1400]" />'
+    "</node></hierarchy>"
+)
+LOGCAT_LINES = [
+    "12-15 11:00:00.000  100  200 I TestApp: log line from recording\n"
+]
+
+
+def ev(event_type: str, code: str, value, ts: float) -> str:
+    return f"[  {ts:.6f}] /dev/input/event2: {event_type:<12} {code:<20} {value & 0xFFFFFFFF:08x}"
+
+
+def tap_lines() -> list[str]:
+    return [
+        ev("EV_ABS", "ABS_MT_TRACKING_ID", 0, 1.0),
+        ev("EV_ABS", "ABS_MT_POSITION_X", 0x4000, 1.0),
+        ev("EV_ABS", "ABS_MT_POSITION_Y", 0x4000, 1.0),
+        ev("EV_SYN", "SYN_REPORT", 0, 1.0),
+        ev("EV_ABS", "ABS_MT_TRACKING_ID", -1, 1.1),
+        ev("EV_SYN", "SYN_REPORT", 0, 1.1),
+    ]
+
+
+class Stream:
+    def __init__(self, lines: list[str], release: threading.Event) -> None:
+        self._lines = lines
+        self._release = release
+        self._index = 0
+
+    def __iter__(self):
+        return self
+
+    def __next__(self):
+        if self._index < len(self._lines):
+            line = self._lines[self._index]
+            self._index += 1
+            return line
+        self._release.wait(5.0)
+        raise StopIteration
+
+
+class Proc:
+    def __init__(self, lines: list[str]) -> None:
+        self._release = threading.Event()
+        self.stdout = Stream(lines, self._release)
+        self.returncode = None
+
+    def poll(self):
+        return self.returncode
+
+    def terminate(self):
+        self.returncode = 0
+        self._release.set()
+
+    def kill(self):
+        self.returncode = -9
+        self._release.set()
+
+
+class FakeClient:
+    def __init__(self) -> None:
+        self.procs: list[Proc] = []
+        self.logcat_procs: list[Proc] = []
+
+    def list_devices(self):
+        return [Device(serial="emulator-5554", state="device", model="Pixel 7")]
+
+    def list_packages(self, serial):
+        return ["com.example.app", "com.other.app"]
+
+    def get_android_info(self, serial):
+        return AndroidInfo(version="15", api_level="35", model="Pixel 7")
+
+    def get_app_info(self, serial, package):
+        return AppInfo(package=package, version_name="1.2.3", version_code="45")
+
+    def get_display_info(self, serial):
+        return DisplayInfo(1080, 2400, 0)
+
+    def get_touch_config(self, serial):
+        return TouchConfig(x_min=0, x_max=32767, y_min=0, y_max=32767)
+
+    def start_getevent(self, serial):
+        proc = Proc(tap_lines())
+        self.procs.append(proc)
+        return proc
+
+    def dump_ui_hierarchy(self, serial):
+        return UI_XML
+
+    def start_logcat(self, serial):
+        proc = Proc(LOGCAT_LINES)
+        self.logcat_procs.append(proc)
+        return proc
+
+    def screencap_png(self, serial):
+        return PNG
+
+
+COMMIT = "abcdef1234567890abcdef1234567890abcdef12"
+
+
+def fake_git(project_path: str) -> GitInfo:
+    return GitInfo(
+        repo_path=project_path,
+        branch="feature/login",
+        commit=COMMIT,
+        short_commit=COMMIT[:7],
+        dirty=False,
+    )
+
+
+def pump(root: tk.Tk, predicate, timeout: float = 6.0) -> bool:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        root.update()
+        if predicate():
+            return True
+        time.sleep(0.02)
+    root.update()
+    return bool(predicate())
+
+
+@unittest.skipIf(not hasattr(tk, "Tk"), "Tkinter недоступен")
+class GuiWorkflowTests(unittest.TestCase):
+    def test_connection_recording_and_export(self) -> None:
+        try:
+            root = tk.Tk()
+        except tk.TclError as exc:
+            self.skipTest(f"Нет графического окружения для Tk: {exc}")
+        root.withdraw()
+        with tempfile.TemporaryDirectory(prefix="ath_gui_") as tmp:
+            tmp_path = Path(tmp)
+            fake_adb = tmp_path / ("adb.exe" if os.name == "nt" else "adb")
+            fake_adb.write_bytes(b"fake")
+            config_path = tmp_path / "settings.json"
+            save_config(
+                AppConfig(
+                    adb_path=str(fake_adb),
+                    device_serial="emulator-5554",
+                    package_name="com.example.app",
+                    project_path=str(tmp_path / "repo"),
+                ),
+                config_path,
+            )
+            client = FakeClient()
+            export_parent = tmp_path / "exports"
+            export_parent.mkdir()
+            errors: list[str] = []
+
+            def record_error(title, message, **kwargs):
+                errors.append(f"{title}: {message}")
+
+            with (
+                patch("android_test_helper.gui.filedialog.askdirectory", return_value=str(export_parent)),
+                patch("android_test_helper.gui.messagebox.askyesno", return_value=False),
+                patch("android_test_helper.gui.messagebox.showerror", side_effect=record_error),
+                patch("android_test_helper.gui.messagebox.showwarning", side_effect=record_error),
+                patch("android_test_helper.gui.messagebox.showinfo", side_effect=record_error),
+            ):
+                app = AndroidTestHelperApp(
+                    root,
+                    config_path=config_path,
+                    auto_refresh=False,
+                    client_factory=lambda path: client,
+                    git_reader=fake_git,
+                    adb_finder=lambda: str(fake_adb),
+                )
+                try:
+                    self.assertFalse(app._recording)
+                    self.assertEqual(str(app.start_button["state"]), "normal")
+                    self.assertEqual(str(app.stop_button["state"]), "disabled")
+
+                    app._startup()
+                    self.assertTrue(
+                        pump(root, lambda: app.header_values["branch"].cget("text") == "feature/login"),
+                        app.message_label.cget("text"),
+                    )
+                    self.assertIn("Android 15", app.header_values["android"].cget("text"))
+                    self.assertIn("1.2.3", app.header_values["app"].cget("text"))
+                    self.assertEqual(app.header_values["commit"].cget("text"), "abcdef1")
+
+                    app.title_var.set("Не сохраняется вход")
+                    app.description_text.insert("1.0", "Открыть приложение и нажать «Войти»")
+
+                    app.start_recording()
+                    self.assertTrue(pump(root, lambda: app._recording and app._displayed_count == 1))
+                    self.assertIn("Запись", app.status_label.cget("text"))
+                    user_ids = app.user_steps_tree.get_children()
+                    raw_ids = app.raw_steps_tree.get_children()
+                    self.assertIn("group-human-0", user_ids)
+                    self.assertIn("group-raw-0", raw_ids)
+                    self.assertEqual(
+                        app.user_steps_tree.item("group-human-0", "values")[2],
+                        "Экран «Вход»",
+                    )
+                    self.assertEqual(
+                        [iid for iid in user_ids if not str(iid).startswith("group-")],
+                        ["0"],
+                    )
+                    self.assertEqual(
+                        [iid for iid in raw_ids if not str(iid).startswith("group-")],
+                        ["0"],
+                    )
+                    values = app.user_steps_tree.item("0", "values")
+                    self.assertEqual(values[0], "1")
+                    self.assertEqual(values[2], "Нажал на кнопку «Войти»")
+                    raw_values = app.raw_steps_tree.item("0", "values")
+                    self.assertEqual(
+                        raw_values[2],
+                        "Тап: кнопка «Войти» (resource-id: com.example.app:id/login_button)",
+                    )
+                    tab_titles = [
+                        app.steps_notebook.tab(tab, "text")
+                        for tab in app.steps_notebook.tabs()
+                    ]
+                    self.assertEqual(
+                        tab_titles, ["Пользовательские шаги", "Сырые шаги"]
+                    )
+                    app.set_steps_view("raw")
+                    self.assertEqual(app.steps_notebook.select(), str(app.raw_tab))
+                    app.set_steps_view("human")
+                    self.assertEqual(app.steps_notebook.select(), str(app.user_tab))
+
+                    app.stop_recording()
+                    self.assertFalse(app._recording)
+                    self.assertEqual(str(app.stop_button["state"]), "disabled")
+                    self.assertTrue(pump(root, lambda: "остановлена" in app.status_label.cget("text")))
+
+                    app.export_report()
+                    self.assertTrue(
+                        pump(root, lambda: app._last_export is not None and not app._busy),
+                        app.message_label.cget("text"),
+                    )
+                    self.assertIsNotNone(app._last_export)
+                    assert app._last_export is not None
+                    self.assertTrue(app._last_export.is_dir())
+                    md_path = app._last_export / "bug-report.md"
+                    html_path = app._last_export / "bug-report.html"
+                    txt_path = app._last_export / "bug-report.txt"
+                    logcat_path = app._last_export / "logcat.txt"
+                    zip_path = app._last_export / "bug-report.zip"
+                    self.assertTrue(md_path.is_file())
+                    self.assertTrue(html_path.is_file())
+                    self.assertTrue(txt_path.is_file())
+                    self.assertTrue(logcat_path.is_file())
+                    self.assertTrue(zip_path.is_file())
+                    md = md_path.read_text(encoding="utf-8")
+                    self.assertIn("| Версия Android | 15 (API 35) |", md)
+                    self.assertIn("| Версия приложения | 1.2.3 (versionCode 45) |", md)
+                    self.assertIn("| Ветка | feature/login |", md)
+                    self.assertIn(f"| Коммит | abcdef1 ({COMMIT}) |", md)
+                    self.assertIn("Не сохраняется вход", md)
+                    self.assertIn("Нажал на кнопку «Войти»", md)
+                    self.assertIn(
+                        "Нажал на кнопку «Войти»", txt_path.read_text(encoding="utf-8")
+                    )
+                    self.assertIn(
+                        "log line from recording", logcat_path.read_text(encoding="utf-8")
+                    )
+                    self.assertTrue((app._last_export / "screenshots" / "step-001.png").is_file())
+                    self.assertEqual(app.header_values["branch"].cget("text"), "feature/login")
+                    self.assertIn("Баг-репорт сохранён", app.message_label.cget("text"))
+                    self.assertTrue(errors == [], errors)
+
+                    # повторный экспорт того же сеанса создаёт новую папку
+                    first_dir = app._last_export
+                    app.export_report()
+                    self.assertTrue(pump(root, lambda: app._last_export != first_dir and not app._busy))
+                    self.assertNotEqual(app._last_export, first_dir)
+                finally:
+                    if not app._closed:
+                        app._on_close()
+            self.assertFalse(app._recording)
+        try:
+            root.destroy()
+        except tk.TclError:
+            pass
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -1,0 +1,719 @@
+"""Интеграционные тесты Recorder с поддельным adb."""
+
+from __future__ import annotations
+
+import tempfile
+import threading
+import time
+import unittest
+from pathlib import Path
+
+from android_test_helper.models import DisplayInfo, TouchConfig
+from android_test_helper.recorder import Recorder
+
+PNG = b"\x89PNG\r\n\x1a\n" + b"fake-png"
+DISPLAY = DisplayInfo(1080, 2400, 0)
+TOUCH = TouchConfig(
+    device_path="/dev/input/event2",
+    name="touch",
+    x_min=0,
+    x_max=32767,
+    y_min=0,
+    y_max=32767,
+)
+
+
+def ev(event_type: str, code: str, value, ts: float) -> str:
+    formatted = f"{value & 0xFFFFFFFF:08x}"
+    return f"[  {ts:.6f}] /dev/input/event2: {event_type:<12} {code:<20} {formatted}"
+
+
+def tap_lines() -> list[str]:
+    return [
+        ev("EV_ABS", "ABS_MT_TRACKING_ID", 0, 1.0),
+        ev("EV_ABS", "ABS_MT_POSITION_X", 0x4000, 1.0),
+        ev("EV_ABS", "ABS_MT_POSITION_Y", 0x4000, 1.0),
+        ev("EV_SYN", "SYN_REPORT", 0, 1.0),
+        ev("EV_ABS", "ABS_MT_TRACKING_ID", -1, 1.1),
+        ev("EV_SYN", "SYN_REPORT", 0, 1.1),
+    ]
+
+
+def two_tap_lines() -> list[str]:
+    lines: list[str] = []
+    for start in (1.0, 2.0):
+        lines.extend(
+            [
+                ev("EV_ABS", "ABS_MT_TRACKING_ID", 0, start),
+                ev("EV_ABS", "ABS_MT_POSITION_X", 0x4000, start),
+                ev("EV_ABS", "ABS_MT_POSITION_Y", 0x4000, start),
+                ev("EV_SYN", "SYN_REPORT", 0, start),
+                ev("EV_ABS", "ABS_MT_TRACKING_ID", -1, start + 0.1),
+                ev("EV_SYN", "SYN_REPORT", 0, start + 0.1),
+            ]
+        )
+    return lines
+
+
+class BlockingStream:
+    def __init__(self, lines: list[str], release: threading.Event) -> None:
+        self._lines = lines
+        self._release = release
+        self._index = 0
+
+    def __iter__(self):
+        return self
+
+    def __next__(self):
+        if self._index < len(self._lines):
+            line = self._lines[self._index]
+            self._index += 1
+            return line
+        self._release.wait(3.0)
+        raise StopIteration
+
+
+class FakeProc:
+    def __init__(self, lines: list[str]) -> None:
+        self._release = threading.Event()
+        self.stdout = BlockingStream(lines, self._release)
+        self.returncode = None
+
+    def poll(self):
+        return self.returncode
+
+    def terminate(self):
+        self.returncode = 0
+        self._release.set()
+
+    def kill(self):
+        self.returncode = -9
+        self._release.set()
+
+
+class EndingStream:
+    def __init__(self, lines: list[str]) -> None:
+        self._lines = lines
+
+    def __iter__(self):
+        return iter(self._lines)
+
+
+class EndingProc(FakeProc):
+    def __init__(self, lines: list[str]) -> None:
+        self.stdout = EndingStream(lines)
+        self.returncode = None
+
+    def poll(self):
+        return self.returncode if self.returncode is not None else 0
+
+
+class FakeAdb:
+    def __init__(self, lines: list[str] | None = None, fail_screenshots: bool = False, end_stream: bool = False) -> None:
+        self.lines = lines if lines is not None else tap_lines()
+        self.fail_screenshots = fail_screenshots
+        self.end_stream = end_stream
+        self.procs: list[FakeProc] = []
+        self.screenshot_calls = 0
+
+    def start_getevent(self, serial: str):
+        proc = EndingProc(self.lines) if self.end_stream else FakeProc(self.lines)
+        self.procs.append(proc)
+        return proc
+
+    def screencap_png(self, serial: str) -> bytes:
+        self.screenshot_calls += 1
+        if self.fail_screenshots:
+            raise RuntimeError("screencap unavailable")
+        return PNG
+
+
+def hierarchy_xml(inner: str) -> str:
+    return (
+        "<?xml version='1.0' encoding='UTF-8' standalone='yes' ?>"
+        f'<hierarchy rotation="0"><node index="0" text="" resource-id="" '
+        f'class="android.widget.FrameLayout" package="com.example.app" '
+        f'bounds="[0,0][1080,2400]">{inner}</node></hierarchy>'
+    )
+
+
+BUTTON_XML = hierarchy_xml(
+    '<node index="1" text="Войти" resource-id="com.example.app:id/login_button" '
+    'class="android.widget.Button" package="com.example.app" clickable="true" '
+    'focusable="true" focused="false" bounds="[100,1000][980,1400]" />'
+)
+
+
+def field_xml(text: str) -> str:
+    return hierarchy_xml(
+        '<node index="1" text="' + text + '" resource-id="com.example.app:id/email" '
+        'class="android.widget.EditText" package="com.example.app" clickable="true" '
+        'focusable="true" focused="true" bounds="[60,1000][1020,1400]" />'
+    )
+
+
+def screen_xml(title: str) -> str:
+    return hierarchy_xml(
+        '<node index="1" text="' + title + '" resource-id="com.example.app:id/title" '
+        'class="android.widget.TextView" package="com.example.app" '
+        'bounds="[40,100][900,180]" />'
+        '<node index="2" text="Далее" resource-id="com.example.app:id/next_button" '
+        'class="android.widget.Button" package="com.example.app" clickable="true" '
+        'focusable="true" bounds="[100,1000][980,1400]" />'
+    )
+
+
+class UiFakeAdb(FakeAdb):
+    def __init__(self, ui_xml: str, **kwargs) -> None:
+        super().__init__(**kwargs)
+        self.ui_xml = ui_xml
+        self.dump_calls = 0
+
+    def dump_ui_hierarchy(self, serial: str) -> str:
+        self.dump_calls += 1
+        return self.ui_xml
+
+
+def password_field_xml(text: str) -> str:
+    return hierarchy_xml(
+        '<node index="1" text="' + text + '" resource-id="com.example.app:id/password" '
+        'class="android.widget.EditText" package="com.example.app" clickable="true" '
+        'focusable="true" focused="true" password="true" bounds="[60,1000][1020,1400]" />'
+    )
+
+
+class LogcatFakeAdb(UiFakeAdb):
+    def __init__(self, ui_xml: str, logcat_lines: list[str], **kwargs) -> None:
+        super().__init__(ui_xml, **kwargs)
+        self.logcat_lines = logcat_lines
+        self.logcat_procs: list[FakeProc] = []
+
+    def start_logcat(self, serial: str):
+        proc = FakeProc(self.logcat_lines)
+        self.logcat_procs.append(proc)
+        return proc
+
+
+class ContextFakeAdb(LogcatFakeAdb):
+    def __init__(self, ui_xml: str, logcat_lines: list[str], activity: str, **kwargs) -> None:
+        super().__init__(ui_xml, logcat_lines, **kwargs)
+        self.activity = activity
+
+    def get_foreground_activity(self, serial: str, package: str = "") -> str:
+        return self.activity
+
+
+def wait_until(predicate, timeout: float = 3.0) -> bool:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if predicate():
+            return True
+        time.sleep(0.01)
+    return bool(predicate())
+
+
+class RecorderTests(unittest.TestCase):
+    def test_records_tap_with_screenshot_and_stops_cleanly(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="ath_rec_") as tmp:
+            adb = UiFakeAdb(BUTTON_XML)
+            recorder = Recorder(adb, "emulator-5554", DISPLAY, TOUCH, screenshot_delay=0.01, temp_root=tmp)
+            try:
+                recorder.start()
+                self.assertTrue(recorder.is_recording)
+                self.assertTrue(wait_until(lambda: recorder.step_count() == 1))
+                recorder.wait_for_screenshots(3.0)
+                steps = recorder.snapshot_steps()
+                self.assertEqual(len(steps), 1)
+                self.assertEqual(steps[0].action, "tap")
+                self.assertEqual(
+                    steps[0].description,
+                    "Тап: кнопка «Войти» (resource-id: com.example.app:id/login_button)",
+                )
+                self.assertTrue(steps[0].screenshot_path)
+                self.assertTrue(Path(steps[0].screenshot_path).is_file())
+                self.assertEqual(Path(steps[0].screenshot_path).read_bytes(), PNG)
+                self.assertTrue(recorder.is_recording)
+                self.assertIsNone(recorder.error)
+                recorder.stop()
+                self.assertFalse(recorder.is_recording)
+                self.assertIsNone(recorder.error)
+            finally:
+                session_dir = recorder.session_dir
+                recorder.close()
+            self.assertFalse(session_dir.exists())
+
+    def test_manual_steps_after_stop(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="ath_rec_") as tmp:
+            adb = UiFakeAdb(BUTTON_XML)
+            recorder = Recorder(adb, "emulator-5554", DISPLAY, TOUCH, screenshot_delay=0.01, temp_root=tmp)
+            try:
+                recorder.start()
+                self.assertTrue(wait_until(lambda: recorder.step_count() == 1))
+                recorder.stop()
+                step_with_shot, error = recorder.add_manual_step("Ручной шаг со скриншотом", True)
+                self.assertIsNone(error)
+                self.assertTrue(step_with_shot.screenshot_path)
+                self.assertTrue(Path(step_with_shot.screenshot_path).is_file())
+                step_without_shot, error = recorder.add_manual_step("Ручной шаг без скриншота", False)
+                self.assertIsNone(error)
+                self.assertIsNone(step_without_shot.screenshot_path)
+                self.assertEqual(recorder.step_count(), 3)
+                with self.assertRaises(ValueError):
+                    recorder.add_manual_step("   ", True)
+            finally:
+                recorder.close()
+
+    def test_screenshot_failure_keeps_step(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="ath_rec_") as tmp:
+            adb = UiFakeAdb(BUTTON_XML, fail_screenshots=True)
+            recorder = Recorder(adb, "emulator-5554", DISPLAY, TOUCH, screenshot_delay=0.01, temp_root=tmp)
+            try:
+                recorder.start()
+                self.assertTrue(wait_until(lambda: recorder.step_count() == 1))
+                recorder.wait_for_screenshots(3.0)
+                steps = recorder.snapshot_steps()
+                self.assertEqual(len(steps), 1)
+                self.assertEqual(steps[0].action, "tap")
+                self.assertIsNone(steps[0].screenshot_path)
+                self.assertIsNotNone(recorder.last_screenshot_error)
+                step, error = recorder.add_manual_step("Ручной шаг", True)
+                self.assertIn("screencap unavailable", error or "")
+                self.assertIsNone(step.screenshot_path)
+            finally:
+                recorder.close()
+
+    def test_unexpected_stream_end_sets_error(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="ath_rec_") as tmp:
+            adb = FakeAdb(end_stream=True)
+            recorder = Recorder(adb, "emulator-5554", DISPLAY, TOUCH, screenshot_delay=0.01, temp_root=tmp)
+            try:
+                recorder.start()
+                self.assertTrue(wait_until(lambda: recorder.error is not None))
+                self.assertIn("Поток событий getevent завершился", recorder.error or "")
+                self.assertFalse(recorder.is_recording)
+            finally:
+                recorder.close()
+
+    def test_close_is_idempotent(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="ath_rec_") as tmp:
+            recorder = Recorder(FakeAdb(), "emulator-5554", DISPLAY, TOUCH, screenshot_delay=0.01, temp_root=tmp)
+            recorder.start()
+            recorder.close()
+            recorder.close()
+            with self.assertRaises(RuntimeError):
+                recorder.add_manual_step("after close", False)
+            with self.assertRaises(RuntimeError):
+                recorder.start()
+
+    def test_coordinate_only_touches_are_recorded_only_as_raw_steps(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="ath_rec_") as tmp:
+            adb = FakeAdb()
+            recorder = Recorder(adb, "emulator-5554", DISPLAY, TOUCH, screenshot_delay=0.01, temp_root=tmp)
+            try:
+                recorder.start()
+                self.assertTrue(wait_until(lambda: recorder.step_count() == 1))
+                step = recorder.snapshot_steps()[0]
+                self.assertEqual(step.action, "tap")
+                self.assertEqual(step.description, "Тап: (540, 1200)")
+                self.assertIsNone(step.element)
+                self.assertTrue(step.raw_only)
+            finally:
+                recorder.close()
+
+    def test_tap_description_uses_ui_element_instead_of_coordinates(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="ath_rec_") as tmp:
+            adb = UiFakeAdb(BUTTON_XML)
+            recorder = Recorder(
+                adb,
+                "emulator-5554",
+                DISPLAY,
+                TOUCH,
+                screenshot_delay=0.01,
+                temp_root=tmp,
+                package="com.example.app",
+                ui_poll_interval=0.03,
+            )
+            try:
+                recorder.start()
+                self.assertTrue(
+                    wait_until(
+                        lambda: recorder.step_count() == 1
+                        and "Войти" in recorder.snapshot_steps()[0].description
+                    )
+                )
+                step = recorder.snapshot_steps()[0]
+                self.assertEqual(step.action, "tap")
+                self.assertEqual(
+                    step.description,
+                    "Тап: кнопка «Войти» (resource-id: com.example.app:id/login_button)",
+                )
+                self.assertNotIn("(540, 1200)", step.description)
+                self.assertIsNotNone(step.element)
+                self.assertGreater(adb.dump_calls, 0)
+            finally:
+                recorder.close()
+
+    def test_ui_text_change_is_recorded_as_input_step(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="ath_rec_") as tmp:
+            adb = UiFakeAdb(field_xml(""))
+            recorder = Recorder(
+                adb,
+                "emulator-5554",
+                DISPLAY,
+                TOUCH,
+                screenshot_delay=0.01,
+                temp_root=tmp,
+                package="com.example.app",
+                ui_poll_interval=0.03,
+            )
+            try:
+                recorder.start()
+                self.assertTrue(wait_until(lambda: recorder._inputs_initialized))
+                adb.ui_xml = field_xml("hello")
+                self.assertTrue(
+                    wait_until(
+                        lambda: any(
+                            step.action == "input" and step.input_text == "hello"
+                            for step in recorder.snapshot_steps()
+                        )
+                    )
+                )
+                inputs = [
+                    step for step in recorder.snapshot_steps() if step.action == "input"
+                ]
+                self.assertEqual(len(inputs), 1)
+                taps = [
+                    step for step in recorder.snapshot_steps() if step.action == "tap"
+                ]
+                self.assertEqual(len(taps), 1)
+                self.assertTrue(taps[0].raw_only)
+                self.assertFalse(inputs[0].raw_only)
+                self.assertIn("Ввод текста в поле «", inputs[0].description)
+                self.assertIn("«hello»", inputs[0].description)
+                self.assertIn("com.example.app:id/email", inputs[0].description)
+            finally:
+                recorder.close()
+
+    def test_step_contains_screen_title_and_activity(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="ath_rec_") as tmp:
+            adb = ContextFakeAdb(
+                screen_xml("Вход"),
+                [],
+                "com.example.app/.LoginActivity",
+            )
+            recorder = Recorder(
+                adb,
+                "emulator-5554",
+                DISPLAY,
+                TOUCH,
+                screenshot_delay=0.01,
+                temp_root=tmp,
+                package="com.example.app",
+                ui_poll_interval=0.03,
+            )
+            try:
+                recorder.start()
+                self.assertTrue(wait_until(lambda: recorder.step_count() == 1))
+                step = recorder.snapshot_steps()[0]
+                self.assertEqual(step.screen_title, "Вход")
+                self.assertEqual(step.activity, "com.example.app/.LoginActivity")
+                self.assertFalse(step.raw_only)
+            finally:
+                recorder.close()
+
+    def test_step_result_detects_opened_screen(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="ath_rec_") as tmp:
+            adb = UiFakeAdb(screen_xml("Вход"))
+            recorder = Recorder(
+                adb,
+                "emulator-5554",
+                DISPLAY,
+                TOUCH,
+                screenshot_delay=0.2,
+                temp_root=tmp,
+                package="com.example.app",
+                ui_poll_interval=5.0,
+            )
+            try:
+                recorder.start()
+                self.assertTrue(wait_until(lambda: recorder.step_count() == 1))
+                adb.ui_xml = screen_xml("Главная")
+                self.assertTrue(
+                    wait_until(
+                        lambda: "Главная"
+                        in recorder.snapshot_steps()[0].result
+                    )
+                )
+                self.assertIn("открылся экран", recorder.snapshot_steps()[0].result)
+            finally:
+                recorder.close()
+
+    def test_screen_change_is_not_attributed_to_earlier_step(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="ath_rec_") as tmp:
+            adb = UiFakeAdb(screen_xml("Вход"), lines=two_tap_lines())
+            recorder = Recorder(
+                adb,
+                "emulator-5554",
+                DISPLAY,
+                TOUCH,
+                screenshot_delay=0.3,
+                temp_root=tmp,
+                package="com.example.app",
+                ui_poll_interval=5.0,
+            )
+            try:
+                recorder.start()
+                self.assertTrue(wait_until(lambda: recorder.step_count() == 2))
+                adb.ui_xml = screen_xml("Главная")
+                self.assertTrue(
+                    wait_until(
+                        lambda: "Главная"
+                        in recorder.snapshot_steps()[1].result
+                    )
+                )
+                first, second = recorder.snapshot_steps()
+                self.assertEqual(first.result, "")
+                self.assertIn("открылся экран «Главная»", second.result)
+            finally:
+                recorder.close()
+
+    def test_logcat_errors_are_not_added_as_steps(self) -> None:
+        lines = [
+            "12-15 11:00:00.000  100  200 D FragmentManager: show LoginFragment\n",
+            "12-15 11:00:01.000  100  200 E MyApp: Что-то пошло не так\n",
+        ]
+        with tempfile.TemporaryDirectory(prefix="ath_rec_") as tmp:
+            adb = ContextFakeAdb(
+                screen_xml("Вход"),
+                lines,
+                "com.example.app/.LoginActivity",
+            )
+            recorder = Recorder(
+                adb,
+                "emulator-5554",
+                DISPLAY,
+                TOUCH,
+                screenshot_delay=0.01,
+                temp_root=tmp,
+                package="com.example.app",
+                ui_poll_interval=0.03,
+            )
+            try:
+                recorder.start()
+                self.assertTrue(
+                    wait_until(
+                        lambda: recorder.logcat_path is not None
+                        and "Что-то пошло не так"
+                        in recorder.logcat_path.read_text(encoding="utf-8")
+                    )
+                )
+                time.sleep(0.1)
+                steps = recorder.snapshot_steps()
+                self.assertFalse(
+                    any(step.action == "log_error" for step in steps)
+                )
+                self.assertFalse(
+                    any("Что-то пошло не так" in step.description for step in steps)
+                )
+                self.assertTrue(
+                    wait_until(
+                        lambda: recorder._tracker.context().fragment == "LoginFragment"
+                    )
+                )
+            finally:
+                recorder.close()
+
+    def test_hardware_keyboard_text_is_recorded_and_merged(self) -> None:
+        lines = [
+            ev("EV_KEY", "KEY_H", 1, 1.0),
+            ev("EV_KEY", "KEY_I", 1, 1.1),
+        ]
+        with tempfile.TemporaryDirectory(prefix="ath_rec_") as tmp:
+            adb = UiFakeAdb(field_xml("hi"), lines=lines)
+            recorder = Recorder(
+                adb,
+                "emulator-5554",
+                DISPLAY,
+                TOUCH,
+                screenshot_delay=0.01,
+                temp_root=tmp,
+                package="com.example.app",
+                ui_poll_interval=0.03,
+            )
+            try:
+                recorder.start()
+                self.assertTrue(
+                    wait_until(
+                        lambda: any(
+                            step.action == "input" and step.input_text == "hi"
+                            for step in recorder.snapshot_steps()
+                        )
+                    )
+                )
+                inputs = [
+                    step for step in recorder.snapshot_steps() if step.action == "input"
+                ]
+                self.assertEqual(len(inputs), 1)
+                self.assertTrue(inputs[0].description.startswith("Ввод текста"))
+                self.assertIn("«hi»", inputs[0].description)
+                self.assertFalse(
+                    any(step.action in ("tap", "key") for step in recorder.snapshot_steps())
+                )
+            finally:
+                recorder.close()
+
+    def test_keyboard_taps_are_not_recorded_as_steps(self) -> None:
+        keyboard_xml = hierarchy_xml(
+            '<node index="1" text="q" resource-id="com.google.android.inputmethod.latin:id/key" '
+            'class="android.widget.Button" package="com.google.android.inputmethod.latin" '
+            'clickable="true" focusable="true" bounds="[60,1000][1020,1400]" />'
+        )
+        with tempfile.TemporaryDirectory(prefix="ath_rec_") as tmp:
+            adb = UiFakeAdb(keyboard_xml)
+            recorder = Recorder(
+                adb,
+                "emulator-5554",
+                DISPLAY,
+                TOUCH,
+                screenshot_delay=0.01,
+                temp_root=tmp,
+                package="com.example.app",
+                ui_poll_interval=0.03,
+            )
+            try:
+                recorder.start()
+                self.assertTrue(wait_until(lambda: adb.dump_calls >= 2))
+                time.sleep(0.15)
+                self.assertEqual(recorder.snapshot_steps(), [])
+                self.assertTrue(wait_until(lambda: adb.screenshot_calls == 0))
+            finally:
+                recorder.close()
+
+    def test_password_value_is_recorded_without_masking(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="ath_rec_") as tmp:
+            adb = UiFakeAdb(password_field_xml(""))
+            recorder = Recorder(
+                adb,
+                "emulator-5554",
+                DISPLAY,
+                TOUCH,
+                screenshot_delay=0.01,
+                temp_root=tmp,
+                package="com.example.app",
+                ui_poll_interval=0.03,
+            )
+            try:
+                recorder.start()
+                self.assertTrue(wait_until(lambda: recorder._inputs_initialized))
+                adb.ui_xml = password_field_xml("secret")
+                self.assertTrue(
+                    wait_until(
+                        lambda: any(
+                            step.action == "input" and step.input_text == "secret"
+                            for step in recorder.snapshot_steps()
+                        )
+                    )
+                )
+                step = next(
+                    step for step in recorder.snapshot_steps() if step.action == "input"
+                )
+                self.assertIn("secret", step.description)
+                self.assertNotIn("•", step.description)
+                self.assertIn("password", step.description)
+            finally:
+                recorder.close()
+
+    def test_password_value_from_hardware_keys_is_shown_when_ui_is_masked(self) -> None:
+        lines = [
+            ev("EV_KEY", "KEY_2", 1, 1.0),
+            ev("EV_KEY", "KEY_2", 1, 1.1),
+        ]
+        with tempfile.TemporaryDirectory(prefix="ath_rec_") as tmp:
+            adb = UiFakeAdb(password_field_xml("••"), lines=lines)
+            recorder = Recorder(
+                adb,
+                "emulator-5554",
+                DISPLAY,
+                TOUCH,
+                screenshot_delay=0.01,
+                temp_root=tmp,
+                package="com.example.app",
+                ui_poll_interval=0.03,
+            )
+            try:
+                recorder.start()
+                self.assertTrue(
+                    wait_until(
+                        lambda: any(
+                            step.action == "input" and step.input_text == "22"
+                            for step in recorder.snapshot_steps()
+                        )
+                    )
+                )
+                step = next(
+                    step for step in recorder.snapshot_steps() if step.action == "input"
+                )
+                self.assertIn("«22»", step.description)
+                self.assertNotIn("•", step.description)
+                self.assertIn("Пароль", step.description)
+            finally:
+                recorder.close()
+
+    def test_masked_password_ui_changes_are_ignored(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="ath_rec_") as tmp:
+            adb = UiFakeAdb(password_field_xml(""))
+            recorder = Recorder(
+                adb,
+                "emulator-5554",
+                DISPLAY,
+                TOUCH,
+                screenshot_delay=0.01,
+                temp_root=tmp,
+                package="com.example.app",
+                ui_poll_interval=0.03,
+            )
+            try:
+                recorder.start()
+                self.assertTrue(wait_until(lambda: recorder._inputs_initialized))
+                adb.ui_xml = password_field_xml("••••")
+                time.sleep(0.15)
+                self.assertFalse(
+                    any(step.action == "input" for step in recorder.snapshot_steps())
+                )
+            finally:
+                recorder.close()
+
+    def test_logcat_is_captured_from_recording_start(self) -> None:
+        lines = ["12-15 11:00:00.000  100  200 I TestApp: logcat from start\n"]
+        with tempfile.TemporaryDirectory(prefix="ath_rec_") as tmp:
+            adb = LogcatFakeAdb(BUTTON_XML, lines)
+            recorder = Recorder(
+                adb,
+                "emulator-5554",
+                DISPLAY,
+                TOUCH,
+                screenshot_delay=0.01,
+                temp_root=tmp,
+                package="com.example.app",
+                ui_poll_interval=0.03,
+            )
+            try:
+                recorder.start()
+                self.assertTrue(
+                    wait_until(
+                        lambda: recorder.logcat_path is not None
+                        and "logcat from start"
+                        in recorder.logcat_path.read_text(encoding="utf-8")
+                    )
+                )
+                recorder.stop()
+                self.assertIsNotNone(recorder.logcat_path)
+                text = recorder.logcat_path.read_text(encoding="utf-8")
+                self.assertIn("logcat from start", text)
+                self.assertEqual(len(adb.logcat_procs), 1)
+            finally:
+                recorder.close()
+
+
+if __name__ == "__main__":
+    unittest.main()

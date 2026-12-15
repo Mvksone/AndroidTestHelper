@@ -1,0 +1,316 @@
+"""Контекст открытого экрана: Activity, фрагмент, заголовок и разбор logcat."""
+
+from __future__ import annotations
+
+import re
+import threading
+from dataclasses import dataclass
+
+from .ui_hierarchy import UiSnapshot, detect_screen_title
+
+_COMPONENT_RE = re.compile(
+    r"(?<![\w.])([A-Za-z][\w]*(?:\.[\w]+)+)/(\.[A-Za-z0-9_$.]+|[A-Za-z0-9_$.]+)"
+)
+_THREADTIME_RE = re.compile(
+    r"^\s*\d{2}-\d{2}\s+\d{2}:\d{2}:\d{2}\.\d+\s+\d+\s+\d+\s+"
+    r"([VDIWEF])\s+(.*?)\s*:\s?(.*)$"
+)
+_SHORT_RE = re.compile(r"^([VDIWEF])/([^:]+):\s?(.*)$")
+_FRAGMENT_RE = re.compile(r"\b([A-Z][A-Za-z0-9_$]*Fragment)\b")
+
+_NOISY_TAG_PARTS = (
+    "opengl",
+    "egl",
+    "gralloc",
+    "surfaceflinger",
+    "bluetooth",
+    "wifi",
+    "telephony",
+    "audioflinger",
+    "cameraservice",
+    "chatty",
+    "statsd",
+    "gpu",
+    "vulkan",
+    "hwui",
+    "binder",
+)
+
+
+@dataclass
+class ScreenContext:
+    title: str = ""
+    activity: str = ""
+    fragment: str = ""
+
+    @property
+    def label(self) -> str:
+        return format_context(self.title, self.activity, self.fragment)
+
+    @property
+    def key(self) -> tuple[str, str, str]:
+        return (self.title, self.activity, self.fragment)
+
+
+@dataclass
+class LogcatEvent:
+    """Извлечённые из одной строки logcat сведения."""
+
+    activity: str = ""
+    fragment: str = ""
+    error: str = ""
+    level: str = ""
+    tag: str = ""
+    message: str = ""
+
+
+def activity_short(activity: str) -> str:
+    text = (activity or "").strip()
+    if not text:
+        return ""
+    if "/" in text:
+        text = text.split("/", 1)[1]
+    text = text.lstrip(".")
+    return text.rsplit(".", 1)[-1].rsplit("$", 1)[-1]
+
+
+def fragment_short(fragment: str) -> str:
+    text = (fragment or "").strip()
+    if not text:
+        return ""
+    return text.rsplit(".", 1)[-1].rsplit("$", 1)[-1]
+
+
+def format_context(title: str = "", activity: str = "", fragment: str = "") -> str:
+    parts: list[str] = []
+    if title:
+        parts.append(f"Экран «{title}»")
+    elif activity:
+        parts.append(f"Экран «{activity_short(activity)}»")
+    if fragment:
+        parts.append(f"Фрагмент «{fragment_short(fragment)}»")
+    return " • ".join(parts)
+
+
+def step_group_label(step) -> str:
+    return format_context(
+        getattr(step, "screen_title", ""),
+        getattr(step, "activity", ""),
+        getattr(step, "fragment", ""),
+    )
+
+
+def _extract_component(text: str, package: str = "") -> str:
+    matches = _COMPONENT_RE.findall(text)
+    if not matches:
+        return ""
+    if package:
+        for left, right in matches:
+            if left == package:
+                return f"{left}/{right}"
+    for left, right in matches:
+        if right.startswith(".") or "Activity" in right:
+            return f"{left}/{right}"
+    left, right = matches[0]
+    return f"{left}/{right}"
+
+
+def parse_activity_from_dumpsys(output: str, package: str = "") -> str:
+    if not output:
+        return ""
+    precedence = (
+        "mResumedActivity",
+        "topResumedActivity",
+        "ResumedActivity",
+        "mFocusedApp",
+    )
+    for marker in precedence:
+        for line in output.splitlines():
+            if marker not in line:
+                continue
+            component = _extract_component(line, package)
+            if component:
+                return component
+    for line in output.splitlines():
+        if "ActivityRecord" in line:
+            component = _extract_component(line, package)
+            if component:
+                return component
+    return ""
+
+
+def _is_noisy_tag(tag: str) -> bool:
+    lowered = (tag or "").lower()
+    if not lowered:
+        return False
+    return any(part in lowered for part in _NOISY_TAG_PARTS)
+
+
+def parse_logcat_line(line: str, package: str = "") -> LogcatEvent:
+    """Выделить из строки logcat переход экрана, фрагмент и ошибки."""
+    text = (line or "").strip()
+    if not text:
+        return LogcatEvent()
+    level = ""
+    tag = ""
+    message = ""
+    match = _THREADTIME_RE.match(text)
+    if match:
+        level, tag, message = match.group(1), match.group(2).strip(), match.group(3).strip()
+    else:
+        short = _SHORT_RE.match(text)
+        if short:
+            level, tag, message = short.group(1), short.group(2).strip(), short.group(3).strip()
+        else:
+            message = text
+
+    activity = ""
+    lowered_message = message.lower()
+    if any(
+        marker in text
+        for marker in (
+            "Displayed",
+            "START u0",
+            "ActivityRecord",
+            "mResumedActivity",
+            "topResumedActivity",
+            "ResumedActivity",
+            "mFocusedApp",
+        )
+    ):
+        activity = _extract_component(text, package)
+
+    fragment = ""
+    if "fragment" in text.lower():
+        fragments = _FRAGMENT_RE.findall(text)
+        if fragments:
+            fragment = fragments[-1]
+
+    error = ""
+    if message:
+        is_error = level in ("E", "F") or "fatal exception" in lowered_message
+        if is_error and not _is_noisy_tag(tag):
+            error = f"{tag}: {message}" if tag else message
+
+    return LogcatEvent(
+        activity=activity,
+        fragment=fragment,
+        error=error,
+        level=level,
+        tag=tag,
+        message=message,
+    )
+
+
+def _normalized_labels(snapshot: UiSnapshot | None) -> set[str]:
+    if snapshot is None:
+        return set()
+    labels: set[str] = set()
+    for element in snapshot.elements:
+        label = " ".join((element.label or "").split())
+        if label:
+            labels.add(label)
+    return labels
+
+
+def detect_new_message(pre: UiSnapshot | None, post: UiSnapshot | None) -> str:
+    """Найти новое сообщение/заголовок диалога, появившееся после действия."""
+    if post is None:
+        return ""
+    previous = _normalized_labels(pre)
+    markers = (
+        "message",
+        "error",
+        "alert",
+        "dialog",
+        "snackbar",
+        "toast",
+        "error_text",
+        "textinput_error",
+    )
+    for element in post.elements:
+        label = " ".join((element.label or "").split())
+        if not label or label in previous or element.is_editable:
+            continue
+        resource_lower = (element.resource_id or "").lower()
+        class_lower = (element.class_name or "").lower()
+        if not (
+            any(marker in resource_lower for marker in markers)
+            or any(marker in class_lower for marker in ("dialog", "snackbar", "toast"))
+        ):
+            continue
+        short = element.short_class.lower()
+        if any(marker in short for marker in ("button", "checkbox", "switch")):
+            continue
+        return label
+    return ""
+
+
+def describe_ui_change(
+    pre_snapshot: UiSnapshot | None,
+    post_snapshot: UiSnapshot | None,
+    pre_context: ScreenContext,
+    post_context: ScreenContext,
+) -> str:
+    """Кратко описать, что изменилось на экране после действия."""
+    if post_snapshot is None:
+        return ""
+    if post_context.title and post_context.title != pre_context.title:
+        return f"открылся экран «{post_context.title}»"
+    if post_context.fragment and post_context.fragment != pre_context.fragment:
+        return f"открылся фрагмент «{fragment_short(post_context.fragment)}»"
+    if post_context.activity and post_context.activity != pre_context.activity:
+        return f"открылась активность «{activity_short(post_context.activity)}»"
+    message = detect_new_message(pre_snapshot, post_snapshot)
+    if message:
+        return f"появилось сообщение «{message}»"
+    return ""
+
+
+class ScreenTracker:
+    """Потокобезопасное состояние открытого экрана/фрагмента."""
+
+    def __init__(self, package: str = "") -> None:
+        self._package = (package or "").strip()
+        self._lock = threading.RLock()
+        self._context = ScreenContext()
+
+    def reset(self) -> None:
+        with self._lock:
+            self._context = ScreenContext()
+
+    def context(self) -> ScreenContext:
+        with self._lock:
+            return ScreenContext(
+                title=self._context.title,
+                activity=self._context.activity,
+                fragment=self._context.fragment,
+            )
+
+    def update_from_ui(self, snapshot: UiSnapshot, display=None) -> str:
+        title = detect_screen_title(snapshot, display, self._package)
+        if title:
+            with self._lock:
+                self._context.title = title
+        return title
+
+    def set_activity(self, activity: str) -> None:
+        if not activity:
+            return
+        with self._lock:
+            if activity != self._context.activity:
+                self._context.activity = activity
+                self._context.fragment = ""
+
+    def apply_event(self, event: LogcatEvent) -> None:
+        with self._lock:
+            if event.activity and event.activity != self._context.activity:
+                self._context.activity = event.activity
+                self._context.fragment = ""
+            if event.fragment:
+                self._context.fragment = event.fragment
+
+    def feed_logcat(self, line: str) -> LogcatEvent:
+        event = parse_logcat_line(line, self._package)
+        self.apply_event(event)
+        return event
