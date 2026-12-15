@@ -8,6 +8,7 @@ from android_test_helper.ui_hierarchy import (
     UiSnapshot,
     detect_screen_title,
     describe_element,
+    field_key,
     humanize_resource_name,
     input_description,
     parse_ui_bounds,
@@ -91,6 +92,20 @@ class HumanizeResourceTests(unittest.TestCase):
         self.assertEqual(email.input_mode, "email")
         self.assertEqual(phone.input_mode, "телефон")
         self.assertEqual(code.input_mode, "число")
+
+    def test_field_key_distinguishes_same_id_with_different_hint(self) -> None:
+        base = (
+            '<hierarchy><node text="" resource-id="com.example.app:id/et_qty" '
+            'class="android.widget.EditText" package="com.example.app" '
+            'hint="{hint}" bounds="[0,0][500,120]" /></hierarchy>'
+        )
+        first = UiSnapshot.from_xml(
+            base.format(hint="Количество по документу")
+        ).editable_elements()[0]
+        second = UiSnapshot.from_xml(
+            base.format(hint="Количество по факту")
+        ).editable_elements()[0]
+        self.assertNotEqual(field_key(first), field_key(second))
 
 
 class ParseHierarchyTests(unittest.TestCase):

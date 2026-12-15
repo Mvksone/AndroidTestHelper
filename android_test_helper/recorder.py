@@ -148,6 +148,7 @@ class Recorder:
         self._events_field: UiElement | None = None
         self._events_field_key = ""
         self._events_field_seq = 0
+        self._events_field_initial_text = ""
         self._ime_buffer = ""
         self._event_known_texts: dict[str, str] = {}
 
@@ -261,6 +262,7 @@ class Recorder:
         self._events_field = None
         self._events_field_key = ""
         self._events_field_seq = 0
+        self._events_field_initial_text = ""
         self._ime_buffer = ""
         self._event_known_texts.clear()
         with self._step_lock:
@@ -654,7 +656,17 @@ class Recorder:
         if not element.label and not element.class_name:
             return
         if element.is_editable:
-            self._set_event_field(element)
+            with self._step_lock:
+                field = self._events_field
+            same = (
+                field is not None
+                and field.package == element.package
+                and field.class_name == element.class_name
+                and field.content_desc.lower() == element.content_desc.lower()
+                and field.password == element.password
+                and field.text == element.text
+            )
+            self._set_event_field(element, force_new=not same)
         else:
             self._clear_event_field()
         matched: Step | None = None
@@ -757,6 +769,7 @@ class Recorder:
                 self._events_field = element
                 self._events_field_key = key
                 self._event_known_texts[key] = element.text
+                self._events_field_initial_text = element.text
                 self._ime_buffer = (
                     ""
                     if self._password_text_is_hidden(element, element.text)
@@ -764,18 +777,34 @@ class Recorder:
                 )
             else:
                 self._events_field = element
+                if not self._events_field_initial_text and element.text:
+                    self._events_field_initial_text = element.text
 
     def _clear_event_field(self) -> None:
         with self._step_lock:
             self._events_field = None
             self._events_field_key = ""
+            self._events_field_initial_text = ""
             self._ime_buffer = ""
 
     def _handle_focus_event(self, event: UiEvent) -> None:
         element = event.to_element()
         if not element.is_editable and not event.is_password:
             return
-        self._set_event_field(element)
+        with self._step_lock:
+            field = self._events_field
+        same_identity = (
+            field is not None
+            and field.package == element.package
+            and field.class_name == element.class_name
+            and field.content_desc.lower() == element.content_desc.lower()
+            and field.password == element.password
+        )
+        same_text = field is not None and field.text == element.text
+        if same_identity and same_text and (element.text or field.text):
+            self._set_event_field(element, force_new=False)
+        else:
+            self._set_event_field(element, force_new=True)
 
     def _handle_text_changed_event(self, event: UiEvent) -> None:
         element = event.to_element()
@@ -793,7 +822,20 @@ class Recorder:
                 and (not event.is_password or field.password)
             )
             if same_field:
-                field.text = event.text
+                source_hint = self._events_field_initial_text or field.text
+                if (
+                    not field.hint
+                    and not field.content_desc
+                    and source_hint
+                    and event.text
+                    and source_hint != event.text
+                    and not source_hint.startswith(event.text)
+                    and not event.text.startswith(source_hint)
+                    and not self._password_text_is_hidden(field, source_hint)
+                ):
+                    field.hint = source_hint
+                if not self._password_text_is_hidden(field, event.text):
+                    field.text = event.text
                 field.password = field.password or event.is_password
                 element = field
                 key = self._events_field_key
@@ -806,6 +848,7 @@ class Recorder:
                 )
                 self._events_field = element
                 self._events_field_key = key
+                self._events_field_initial_text = ""
                 self._ime_buffer = ""
                 self._event_known_texts[key] = ""
             if self._password_text_is_hidden(element, event.text):
@@ -1070,12 +1113,13 @@ class Recorder:
     def _password_text_is_hidden(element: UiElement, text: str) -> bool:
         """UI-иерархия может отдавать пароль пустым или точками — это не значение."""
         stripped = (text or "").strip()
+        mask_chars = "•●·*▪■◦✱"
+        is_password = element.password or element.input_mode == "пароль"
         if not stripped:
-            return element.password or element.input_mode == "пароль"
-        masked = all(char in "•●·*▪■◦✱" for char in stripped)
-        if masked:
+            return is_password
+        if is_password and any(char in mask_chars for char in stripped):
             return True
-        return False
+        return all(char in mask_chars for char in stripped)
 
     @staticmethod
     def _copy_field_meta(target: UiElement, source: UiElement | None) -> None:
@@ -1121,17 +1165,51 @@ class Recorder:
                 element = replace(last.element)
             else:
                 self._copy_field_meta(element, last.element)
+                self._capture_hint_from_text(element, last.element, text)
             last.raw_only = True
-        if last is not None and self._can_merge_input(last, field_key):
+        merge_target: Step | None = None
+        if last is not None:
+            if last.action == "input" and self._can_merge_input(last, field_key):
+                merge_target = last
+            elif (
+                last.action in ("tap", "long_press")
+                and last.raw_only
+                and last.element is not None
+                and last.element.is_editable
+            ):
+                # Повторный тап по тому же полю не должен разрывать ввод:
+                # ищем предыдущий пользовательский шаг ввода этого поля.
+                for candidate in reversed(self._steps[:-1]):
+                    if candidate.raw_only:
+                        continue
+                    if candidate.action == "input" and self._can_merge_input(
+                        candidate, field_key
+                    ):
+                        same_field = (
+                            not field_key
+                            or not candidate.input_field
+                            or candidate.input_field == field_key
+                        )
+                        if (
+                            not field_key
+                            and candidate.input_field
+                        ):
+                            same_field = (
+                                ui_field_key(last.element) == candidate.input_field
+                            )
+                        if same_field:
+                            merge_target = candidate
+                    break
+        if merge_target is not None:
             if element is not None:
-                last.element = element
+                merge_target.element = element
             if field_key:
-                last.input_field = field_key
-            last.input_text = text
-            last.timestamp = now_local()
-            last.description = input_description(last.element, text)
-            self._queue_input_screenshot_locked(last)
-            return last
+                merge_target.input_field = field_key
+            merge_target.input_text = text
+            merge_target.timestamp = now_local()
+            merge_target.description = input_description(merge_target.element, text)
+            self._queue_input_screenshot_locked(merge_target)
+            return merge_target
         if not text and element is None and not field_key:
             return None
         context = self._tracker.context()
@@ -1151,6 +1229,25 @@ class Recorder:
         self._action_events.append((id(step), action_time))
         self._queue_input_screenshot_locked(step)
         return step
+
+    @classmethod
+    def _capture_hint_from_text(
+        cls, element: UiElement, source: UiElement | None, text: str
+    ) -> None:
+        """Если до ввода в поле отображалась подсказка — сохранить её как hint."""
+        if element.hint or element.content_desc or source is None:
+            return
+        if not source.is_editable:
+            return
+        old_text = (source.text or "").strip()
+        new_text = (text or "").strip()
+        if not old_text or not new_text or old_text == new_text:
+            return
+        if old_text.startswith(new_text) or new_text.startswith(old_text):
+            return
+        if cls._password_text_is_hidden(source, old_text):
+            return
+        element.hint = old_text
 
     # ------------------------------------------------------------------ определение элементов
     def _is_keyboard_element(self, element: UiElement) -> bool:

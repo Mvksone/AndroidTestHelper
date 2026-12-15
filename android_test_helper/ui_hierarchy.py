@@ -182,9 +182,13 @@ def element_key(element: UiElement) -> str:
 
 def field_key(element: UiElement) -> str:
     """Ключ поля ввода, не зависящий от изменения его границ (например, при клавиатуре)."""
+    base = (
+        f"{element.package}|{element.class_name}|{element.resource_id}|"
+        f"{element.hint}|{element.content_desc}|{element.input_mode}"
+    )
     if element.resource_id:
-        return f"{element.package}|{element.class_name}|{element.resource_id}"
-    return element_key(element)
+        return base
+    return f"{base}|{element.bounds}"
 
 
 def element_kind(element: UiElement) -> str:

@@ -8,9 +8,10 @@ import time
 import unittest
 from pathlib import Path
 
-from android_test_helper.models import DisplayInfo, TouchConfig
+from android_test_helper.models import DisplayInfo, Step, TouchConfig, UiElement
 from android_test_helper.recorder import Recorder
 from android_test_helper.report import humanize_step
+from android_test_helper.ui_hierarchy import field_key as ui_field_key
 
 PNG = b"\x89PNG\r\n\x1a\n" + b"fake-png"
 DISPLAY = DisplayInfo(1080, 2400, 0)
@@ -867,7 +868,7 @@ class RecorderTests(unittest.TestCase):
         masked_event = (
             "12-15 13:52:25.500 EventType: TYPE_VIEW_TEXT_CHANGED; EventTime: 11; "
             "PackageName: com.example.app; [ ClassName: android.widget.EditText; "
-            "Text: [••••]; ContentDescription: Пароль; IsEnabled: true; "
+            "Text: [•u]; ContentDescription: Пароль; IsEnabled: true; "
             "IsPassword: true; ]"
         )
         with tempfile.TemporaryDirectory(prefix="ath_rec_") as tmp:
@@ -893,6 +894,90 @@ class RecorderTests(unittest.TestCase):
                 time.sleep(0.15)
                 self.assertFalse(
                     any(step.action == "input" for step in recorder.snapshot_steps())
+                )
+            finally:
+                recorder.close()
+
+    def test_input_is_merged_across_repeated_field_taps(self) -> None:
+        element = UiElement(
+            package="com.example.app",
+            class_name="android.widget.EditText",
+            content_desc="Количество",
+            resource_id="com.example.app:id/qty",
+            bounds=(0, 0, 100, 100),
+            clickable=True,
+        )
+        key = ui_field_key(element)
+        with tempfile.TemporaryDirectory(prefix="ath_rec_") as tmp:
+            recorder = Recorder(
+                FakeAdb(),
+                "emulator-5554",
+                DISPLAY,
+                TOUCH,
+                screenshot_delay=0.01,
+                temp_root=tmp,
+                package="com.example.app",
+            )
+            try:
+                with recorder._step_lock:
+                    recorder._steps.append(
+                        Step("tap", "Тап", element=element)
+                    )
+                    recorder._record_input_locked("EU", element, key)
+                    recorder._steps.append(
+                        Step("tap", "Тап", element=element)
+                    )
+                    recorder._record_input_locked("EUR-00", element, key)
+                steps = recorder.snapshot_steps()
+                inputs = [step for step in steps if step.action == "input"]
+                self.assertEqual(len(inputs), 1)
+                self.assertEqual(inputs[0].input_text, "EUR-00")
+                taps = [step for step in steps if step.action == "tap"]
+                self.assertTrue(all(step.raw_only for step in taps))
+            finally:
+                recorder.close()
+
+    def test_field_hint_is_captured_from_pre_input_text(self) -> None:
+        source = UiElement(
+            package="com.example.app",
+            class_name="android.widget.EditText",
+            resource_id="com.example.app:id/qty",
+            text="Введите количество",
+            bounds=(0, 0, 100, 100),
+            clickable=True,
+        )
+        target = UiElement(
+            package="com.example.app",
+            class_name="android.widget.EditText",
+            resource_id="com.example.app:id/qty",
+            text="EU",
+            bounds=(0, 0, 100, 100),
+            clickable=True,
+        )
+        key = ui_field_key(source)
+        with tempfile.TemporaryDirectory(prefix="ath_rec_") as tmp:
+            recorder = Recorder(
+                FakeAdb(),
+                "emulator-5554",
+                DISPLAY,
+                TOUCH,
+                screenshot_delay=0.01,
+                temp_root=tmp,
+                package="com.example.app",
+            )
+            try:
+                with recorder._step_lock:
+                    recorder._steps.append(Step("tap", "Тап", element=source))
+                    recorder._record_input_locked("EU", target, key)
+                step = next(
+                    step
+                    for step in recorder.snapshot_steps()
+                    if step.action == "input"
+                )
+                self.assertEqual(step.element.hint, "Введите количество")
+                self.assertEqual(
+                    humanize_step(step),
+                    "В поле «Введите количество» ввел значение «EU»",
                 )
             finally:
                 recorder.close()
