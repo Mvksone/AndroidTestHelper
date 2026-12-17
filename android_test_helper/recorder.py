@@ -42,6 +42,7 @@ from .ui_events import (
     TYPE_VIEW_CLICKED,
     TYPE_VIEW_FOCUSED,
     TYPE_VIEW_LONG_CLICKED,
+    TYPE_VIEW_SCROLLED,
     TYPE_VIEW_TEXT_CHANGED,
     TYPE_WINDOW_CONTENT_CHANGED,
     TYPE_WINDOW_STATE_CHANGED,
@@ -211,7 +212,14 @@ class Recorder:
         self._events_thread: threading.Thread | None = None
         self._events_stop = threading.Event()
         self._pending_touch_steps: deque[tuple[Step, float]] = deque(maxlen=50)
-        self._pending_click_events: deque[tuple[str, UiElement, float]] = deque(maxlen=50)
+        self._pending_click_events: deque[
+            tuple[str, UiElement, float, float, bool, UiSnapshot | None, ScreenContext]
+        ] = deque(maxlen=50)
+        self._helper_click_steps: deque[tuple[Step, str, float]] = deque(maxlen=50)
+        self._helper_scroll_steps: deque[tuple[Step, float]] = deque(maxlen=20)
+        self._last_scroll_time = 0.0
+        self._last_scroll_step: Step | None = None
+        self._last_scroll_step_time = 0.0
         self._events_field: UiElement | None = None
         self._events_field_key = ""
         self._events_field_seq = 0
@@ -360,6 +368,11 @@ class Recorder:
             self._context_applied_seq = 0
         self._pending_touch_steps.clear()
         self._pending_click_events.clear()
+        self._helper_click_steps.clear()
+        self._helper_scroll_steps.clear()
+        self._last_scroll_time = 0.0
+        self._last_scroll_step = None
+        self._last_scroll_step_time = 0.0
         self._events_field = None
         self._events_field_key = ""
         self._events_field_seq = 0
@@ -536,6 +549,16 @@ class Recorder:
             # интерфейса, чтобы следующий ввод попал в правильное поле.
             self._request_ui_refresh()
             return
+        now = time.monotonic()
+        if self._semantic_events_active():
+            if gesture.action in ("tap", "long_press") and self._consume_helper_click_step(
+                gesture.action, now
+            ):
+                return
+            if gesture.action in ("swipe", "multi") and self._consume_helper_scroll_step(
+                now
+            ):
+                return
         snapshot, _ = self._latest_snapshot()
         context = self._tracker.context()
         if gesture.action in ("tap", "long_press", "swipe", "multi"):
@@ -861,9 +884,11 @@ class Recorder:
             return
         now = time.monotonic()
         self._flush_pending_click_events(now)
-        self._handle_semantic_event(event, now)
+        self._handle_semantic_event(event, now, from_helper=True)
 
-    def _handle_semantic_event(self, event: UiEvent, now: float) -> None:
+    def _handle_semantic_event(
+        self, event: UiEvent, now: float, from_helper: bool = False
+    ) -> None:
         if is_keyboard_package(event.package, self._package):
             if event.event_type in (TYPE_VIEW_CLICKED, TYPE_VIEW_LONG_CLICKED):
                 self._handle_ime_click_event(event)
@@ -877,10 +902,13 @@ class Recorder:
             )
         ):
             return
+        if event.event_type == TYPE_VIEW_SCROLLED:
+            self._handle_scroll_event(event, now)
+            return
         self._track_event_mode_button(event)
         self._track_event_hint_text(event)
         if event.event_type in (TYPE_VIEW_CLICKED, TYPE_VIEW_LONG_CLICKED):
-            self._handle_click_event(event, now)
+            self._handle_click_event(event, now, from_helper=from_helper)
         elif event.event_type == TYPE_VIEW_FOCUSED:
             self._handle_focus_event(event)
         elif event.event_type == TYPE_VIEW_TEXT_CHANGED:
@@ -1168,7 +1196,17 @@ class Recorder:
                 step.description = f"Тап: {describe_element(element)}"
         self._apply_pending_event_result(step)
 
-    def _handle_click_event(self, event: UiEvent, now: float) -> None:
+    def _handle_click_event(
+        self, event: UiEvent, now: float, from_helper: bool = False
+    ) -> None:
+        if (
+            now - self._last_scroll_time <= 0.45
+            or (
+                self._last_scroll_step is not None
+                and now - self._last_scroll_step_time <= 0.45
+            )
+        ):
+            return
         action = "long_press" if event.event_type == TYPE_VIEW_LONG_CLICKED else "tap"
         element = event.to_element()
         if not element.label and not element.class_name:
@@ -1204,12 +1242,26 @@ class Recorder:
                 matched = step
                 break
             if matched is None:
-                self._pending_click_events.append((action, element, now))
+                snapshot, _ = self._latest_snapshot()
+                context = self._tracker.context()
+                delay = 0.25 if from_helper else 0.8
+                self._pending_click_events.append(
+                    (
+                        action,
+                        element,
+                        now,
+                        delay,
+                        from_helper,
+                        snapshot,
+                        context,
+                    )
+                )
         if matched is not None:
             self._enrich_touch_step(matched, action, element)
             return
+        delay = 0.25 if from_helper else 0.8
         timer = threading.Timer(
-            0.8, lambda: self._flush_pending_click_events(time.monotonic())
+            delay, lambda: self._flush_pending_click_events(time.monotonic())
         )
         timer.daemon = True
         timer.start()
@@ -1217,9 +1269,8 @@ class Recorder:
     def _match_pending_click_to_touch(self, step: Step, action: str, now: float) -> None:
         matched: UiElement | None = None
         with self._step_lock:
-            for index, (event_action, element, moment) in enumerate(
-                list(self._pending_click_events)
-            ):
+            for index, entry in enumerate(list(self._pending_click_events)):
+                event_action, element, moment = entry[0], entry[1], entry[2]
                 if event_action != action or now - moment > 2.0:
                     continue
                 try:
@@ -1234,15 +1285,20 @@ class Recorder:
     def _flush_pending_click_events(self, now: float) -> None:
         if self._stop_event.is_set():
             return
-        pending: list[tuple[str, UiElement, float]] = []
+        pending: list[
+            tuple[str, UiElement, float, float, bool, UiSnapshot | None, ScreenContext]
+        ] = []
         with self._step_lock:
             while (
                 self._pending_click_events
-                and now - self._pending_click_events[0][2] >= 0.8
+                and now - self._pending_click_events[0][2]
+                >= self._pending_click_events[0][3]
             ):
-                pending.append(self._pending_click_events.popleft())
-        for action, element, moment in pending:
-            context = self._tracker.context()
+                entry = self._pending_click_events.popleft()
+                if entry[4] and now - self._last_scroll_time <= 0.45:
+                    continue
+                pending.append(entry)
+        for action, element, moment, delay, from_helper, snapshot, context in pending:
             if action == "long_press":
                 description = f"Долгое нажатие: {describe_element(element)}"
             else:
@@ -1259,8 +1315,85 @@ class Recorder:
             with self._step_lock:
                 self._steps.append(step)
                 self._action_events.append((id(step), moment))
+                self._step_pre[id(step)] = (snapshot, context, moment)
+                if from_helper:
+                    self._helper_click_steps.append((step, action, moment))
             self._queue.put((step, self._screenshot_delay))
             self._apply_pending_event_result(step)
+
+    def _consume_helper_click_step(self, action: str, now: float) -> bool:
+        with self._step_lock:
+            for index in range(len(self._helper_click_steps) - 1, -1, -1):
+                step, helper_action, moment = self._helper_click_steps[index]
+                if now - moment > 1.5:
+                    try:
+                        del self._helper_click_steps[index]
+                    except IndexError:
+                        pass
+                    continue
+                if helper_action != action:
+                    continue
+                try:
+                    del self._helper_click_steps[index]
+                except IndexError:
+                    pass
+                return True
+        return False
+
+    def _consume_helper_scroll_step(self, now: float) -> bool:
+        with self._step_lock:
+            while self._helper_scroll_steps:
+                step, moment = self._helper_scroll_steps[0]
+                if now - moment > 1.5:
+                    self._helper_scroll_steps.popleft()
+                    continue
+                self._helper_scroll_steps.popleft()
+                return True
+        return False
+
+    def _handle_scroll_event(self, event: UiEvent, now: float) -> None:
+        self._last_scroll_time = now
+        element = event.to_element()
+        with self._step_lock:
+            kept = [
+                entry
+                for entry in self._pending_click_events
+                if not (entry[4] and now - entry[2] <= 1.0)
+            ]
+            self._pending_click_events.clear()
+            self._pending_click_events.extend(kept)
+            if (
+                self._last_scroll_step is not None
+                and now - self._last_scroll_step_time <= 0.9
+            ):
+                self._last_scroll_step_time = now
+                return
+            self._last_scroll_step_time = now
+        snapshot, _ = self._latest_snapshot()
+        context = self._tracker.context()
+        target = element if element.label or element.class_name else None
+        description = (
+            f"Свайп: {describe_element(target)}"
+            if target is not None
+            else "Прокрутил экран"
+        )
+        step = Step(
+            action="swipe",
+            description=description,
+            timestamp=now_local(),
+            element=target,
+            screen_title=context.title,
+            activity=context.activity,
+            fragment=context.fragment,
+        )
+        with self._step_lock:
+            self._steps.append(step)
+            self._action_events.append((id(step), now))
+            self._step_pre[id(step)] = (snapshot, context, now)
+            self._helper_scroll_steps.append((step, now))
+            self._last_scroll_step = step
+        self._queue.put((step, self._screenshot_delay))
+        self._apply_pending_event_result(step)
 
     def _set_event_field(self, element: UiElement, force_new: bool = False) -> None:
         self._enrich_event_element_from_snapshot(element)
@@ -1393,6 +1526,9 @@ class Recorder:
             element.resource_id = match.resource_id
         if not element.mode_text and match.mode_text:
             element.mode_text = match.mode_text
+        if not element.class_name and match.class_name:
+            element.class_name = match.class_name
+        element.editable = element.editable or match.editable
         element.password = element.password or match.password
 
     def _clear_event_field(self) -> None:
@@ -1814,6 +1950,12 @@ class Recorder:
             return
         now = time.monotonic()
         with self._step_lock:
+            if self._pending_click_events:
+                # Действие ещё не оформлено как шаг; результат подхватит его анализ.
+                return
+            if now - self._last_scroll_time <= 0.6:
+                # Изменения содержимого при прокрутке не являются отдельными шагами.
+                return
             action_events = list(self._action_events)
             if action_events and now - action_events[-1][1] <= 2.0:
                 step_id = action_events[-1][0]
@@ -1830,6 +1972,18 @@ class Recorder:
                         return
                     if (target.result or "").strip().lower() == result.lower():
                         return
+                return
+            significant = result.startswith(
+                (
+                    "открылся экран",
+                    "открылся фрагмент",
+                    "открылась активность",
+                    "открылся диалог",
+                    "появилось сообщение",
+                )
+            )
+            if not significant:
+                return
             description = result[:1].upper() + result[1:]
             last = self._steps[-1] if self._steps else None
             if (
@@ -2215,6 +2369,13 @@ class Recorder:
         action_time: float,
     ) -> None:
         if self._stop_event.is_set():
+            return
+        if (
+            step.action == "swipe"
+            and step.element is not None
+            and step.element.scrollable
+        ):
+            # Прокрутка меняет видимые элементы списка, но это не результат шага.
             return
         deadline = self._next_action_time(id(step), action_time)
         entry = self._history_snapshot(action_time, deadline)

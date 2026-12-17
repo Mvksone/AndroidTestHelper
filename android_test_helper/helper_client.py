@@ -60,8 +60,9 @@ def parse_helper_event(payload: Mapping[str, Any]) -> UiEvent | None:
         window_id = int(payload.get("windowId") or 0)
     except (TypeError, ValueError):
         window_id = 0
+    event_type = _clean_text(payload.get("event"))
     return UiEvent(
-        event_type=_clean_text(payload.get("event")),
+        event_type=event_type,
         event_time=event_time,
         package=_clean_text(payload.get("package")),
         class_name=_clean_text(payload.get("class")),
@@ -72,7 +73,8 @@ def parse_helper_event(payload: Mapping[str, Any]) -> UiEvent | None:
         resource_id=_clean_text(payload.get("resourceId")),
         bounds=(values[0], values[1], values[2], values[3]),
         clickable=_as_bool(payload.get("clickable")),
-        editable=_as_bool(payload.get("editable")),
+        editable=_as_bool(payload.get("editable"))
+        or event_type == "TYPE_VIEW_TEXT_CHANGED",
         focused=_as_bool(payload.get("focused")),
         checked=_as_bool(payload.get("checked")),
         selected=_as_bool(payload.get("selected")),

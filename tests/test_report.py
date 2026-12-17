@@ -66,6 +66,60 @@ class ReportRowsTests(unittest.TestCase):
         self.assertEqual(rows["Состояние рабочей копии"], "не определено")
 
 
+class HumanizeTests(unittest.TestCase):
+    def test_generic_container_uses_visible_label(self) -> None:
+        element = UiElement(
+            package="com.example.app",
+            class_name="android.view.ViewGroup",
+            content_desc="Контроль",
+            bounds=(0, 0, 100, 100),
+            clickable=True,
+        )
+        step = Step("tap", "Тап", element=element)
+        self.assertEqual(humanize_step(step), "Нажал на «Контроль»")
+
+    def test_technical_contract_label_is_humanized(self) -> None:
+        button = UiElement(
+            package="com.example.app",
+            class_name="android.widget.Button",
+            text="INPUT",
+            bounds=(0, 0, 100, 100),
+            clickable=True,
+        )
+        step = Step("tap", "Тап", element=button)
+        self.assertEqual(humanize_step(step), "Нажал на кнопку «Ввод»")
+
+    def test_password_field_uses_resource_name(self) -> None:
+        field = UiElement(
+            package="com.example.app",
+            class_name="android.widget.EditText",
+            resource_id="com.example.app:id/password_input",
+            text="p",
+            password=True,
+            bounds=(0, 0, 100, 100),
+            clickable=True,
+        )
+        step = Step("input", "Ввод", element=field, input_text="p")
+        self.assertEqual(
+            humanize_step(step),
+            "В поле «Пароль» ввел значение «p»",
+        )
+
+    def test_unnamed_password_field_uses_mode(self) -> None:
+        field = UiElement(
+            package="com.example.app",
+            text="p",
+            password=True,
+            editable=True,
+            bounds=(0, 0, 100, 100),
+        )
+        step = Step("input", "Ввод", element=field, input_text="p")
+        self.assertEqual(
+            humanize_step(step),
+            "В поле «Пароль» ввел значение «p»",
+        )
+
+
 class RenderTests(unittest.TestCase):
     def setUp(self) -> None:
         self.meta = make_meta()

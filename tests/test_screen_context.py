@@ -210,7 +210,7 @@ class ChangeDetectionTests(unittest.TestCase):
                 ScreenContext(title="Вход"),
                 ScreenContext(title="Вход"),
             ),
-            "появился элемент «Промокод»",
+            "",
         )
 
     def test_new_dialog_is_described(self) -> None:

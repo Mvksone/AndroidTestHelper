@@ -12,7 +12,12 @@ from typing import Mapping, Sequence
 
 from .models import ReportMeta, Step, now_local
 from .screen_context import step_group_label
-from .ui_hierarchy import element_kind, field_name, humanize_resource_name
+from .ui_hierarchy import (
+    element_kind,
+    field_name,
+    humanize_control_label,
+    humanize_resource_name,
+)
 from .utils import format_datetime, format_time, safe_filename
 
 _IMAGE_SIGNATURES: tuple[tuple[bytes, str, str], ...] = (
@@ -100,16 +105,24 @@ _KIND_ACCUSATIVE = {
 def _human_label(element) -> str:
     if element.is_editable:
         return field_name(element)
-    label = element.label
+    label = humanize_control_label(element.label)
     if label:
         return label
-    return humanize_resource_name(element.resource_short) or element.resource_short or ""
+    return (
+        humanize_control_label(humanize_resource_name(element.resource_short))
+        or element.resource_short
+        or ""
+    )
 
 
 def _human_element(element) -> str:
     kind = element_kind(element)
     kind = _KIND_ACCUSATIVE.get(kind, kind)
     label = _human_label(element)
+    if kind == "элемент" and label:
+        return f"«{label}»"
+    if label and label.lower().startswith(kind.lower()):
+        return label[:1].lower() + label[1:]
     if label:
         return f"{kind} «{label}»"
     return kind
@@ -150,6 +163,8 @@ def _humanize_step_base(step: Step) -> str:
             label = _human_label(element)
             target = f"{kind} «{label}»" if label else kind
             if kind in ("список", "область прокрутки"):
+                if label and label.lower().startswith(kind.lower()):
+                    return f"Прокрутил {label[:1].lower() + label[1:]}"
                 return f"Прокрутил {target}"
             return f"Сделал свайп: {target}"
         if action == "multi":
@@ -162,6 +177,8 @@ def _humanize_step_base(step: Step) -> str:
             return f"Нажал кнопку «{description[len(prefix):].strip()}»"
         return description
     if action == "swipe":
+        if (step.description or "").startswith("Прокрутил"):
+            return step.description
         return "Сделал свайп"
     return step.description
 

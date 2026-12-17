@@ -13,7 +13,11 @@ from android_test_helper.recorder import Recorder
 from android_test_helper.report import humanize_step
 from android_test_helper.screen_context import parse_logcat_line
 from android_test_helper.ui_hierarchy import field_key as ui_field_key
-from android_test_helper.ui_events import TYPE_VIEW_CLICKED, UiEvent
+from android_test_helper.ui_events import (
+    TYPE_VIEW_CLICKED,
+    TYPE_VIEW_SCROLLED,
+    UiEvent,
+)
 
 PNG = b"\x89PNG\r\n\x1a\n" + b"fake-png"
 DISPLAY = DisplayInfo(1080, 2400, 0)
@@ -1444,12 +1448,16 @@ class RecorderTests(unittest.TestCase):
                 recorder.start()
                 self.assertTrue(wait_until(lambda: adb.dump_calls >= 3))
                 self.assertEqual(recorder.step_count(), 0)
-                adb.ui_xml = screen_xml("Главная")
+                adb.ui_xml = hierarchy_xml(
+                    '<node text="Ошибка" resource-id="android:id/alertTitle" '
+                    'class="android.widget.TextView" package="com.example.app" '
+                    'bounds="[100,800][900,900]" />'
+                )
                 self.assertTrue(
                     wait_until(
                         lambda: any(
                             step.action == "ui_change"
-                            and "Главная" in step.description
+                            and "диалог «Ошибка»" in step.description
                             for step in recorder.snapshot_steps()
                         )
                     )
@@ -1757,6 +1765,53 @@ class RecorderTests(unittest.TestCase):
                 ]
                 self.assertEqual(len(inputs), 1)
                 self.assertEqual(inputs[0].input_text, "22")
+            finally:
+                recorder.close()
+
+    def test_helper_scroll_is_single_user_step_and_drops_clicks(self) -> None:
+        scroll_event = UiEvent(
+            event_type=TYPE_VIEW_SCROLLED,
+            package="com.example.app",
+            class_name="androidx.recyclerview.widget.RecyclerView",
+            content_desc="Elements List",
+            resource_id="com.example.app:id/list",
+            bounds=(0, 200, 500, 1200),
+            scrollable=True,
+        )
+        click_event = UiEvent(
+            event_type=TYPE_VIEW_CLICKED,
+            package="com.example.app",
+            class_name="android.view.ViewGroup",
+            content_desc="Контроль",
+            bounds=(10, 300, 240, 400),
+            clickable=True,
+        )
+        with tempfile.TemporaryDirectory(prefix="ath_rec_") as tmp:
+            adb = HelperUiFakeAdb(BUTTON_XML, lines=[])
+            recorder = Recorder(
+                adb,
+                "emulator-5554",
+                DISPLAY,
+                TOUCH,
+                screenshot_delay=0.01,
+                temp_root=tmp,
+                package="com.example.app",
+            )
+            try:
+                recorder.start()
+                adb.helper.on_event(click_event)
+                adb.helper.on_event(scroll_event)
+                adb.helper.on_event(scroll_event)
+                adb.helper.on_event(click_event)
+                self.assertTrue(wait_until(lambda: recorder.step_count() >= 1))
+                time.sleep(0.4)
+                steps = recorder.snapshot_steps()
+                self.assertEqual(len(steps), 1)
+                self.assertEqual(steps[0].action, "swipe")
+                self.assertEqual(
+                    humanize_step(steps[0]),
+                    "Прокрутил список элементов",
+                )
             finally:
                 recorder.close()
 

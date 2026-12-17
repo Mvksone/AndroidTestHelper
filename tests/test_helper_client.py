@@ -60,6 +60,23 @@ class ParseHelperEventTests(unittest.TestCase):
     def test_ignores_non_event(self) -> None:
         self.assertIsNone(parse_helper_event({"type": "hello"}))
 
+    def test_text_changed_event_is_editable(self) -> None:
+        event = parse_helper_event(
+            {
+                "type": "event",
+                "event": "TYPE_VIEW_TEXT_CHANGED",
+                "package": "ru.axelot.wmsx5",
+                "text": "p",
+                "password": True,
+            }
+        )
+        self.assertIsNotNone(event)
+        assert event is not None
+        self.assertTrue(event.editable)
+        self.assertTrue(event.is_password)
+        element = event.to_element()
+        self.assertTrue(element.is_editable)
+
 
 class HelperClientTests(unittest.TestCase):
     def test_receives_event_and_snapshot_over_socket(self) -> None:

@@ -496,12 +496,6 @@ def describe_ui_change(
     message = detect_new_message(pre_snapshot, post_snapshot)
     if message:
         return f"появилось сообщение «{message}»"
-    new_elements = detect_new_elements(pre_snapshot, post_snapshot)
-    if len(new_elements) == 1:
-        return f"появился элемент «{new_elements[0]}»"
-    if new_elements:
-        shown = ", ".join(f"«{label}»" for label in new_elements)
-        return f"появились элементы: {shown}"
     return ""
 
 

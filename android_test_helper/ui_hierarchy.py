@@ -80,6 +80,34 @@ _ID_WORD_MAP = {
     "close": "Закрыть",
 }
 
+_TECH_LABEL_MAP = {
+    "select_list": "Выбор из списка",
+    "input": "Ввод",
+    "confirm": "Подтвердить",
+    "create_new": "Создать",
+    "elements list": "Список элементов",
+    "task queue list": "Очереди задач",
+    "bottom panel": "Нижняя панель",
+}
+
+_GENERIC_CONTAINER_CLASSES = {
+    "viewgroup",
+    "linearlayout",
+    "framelayout",
+    "constraintlayout",
+    "view",
+    "cardview",
+    "materialcardview",
+}
+
+
+def humanize_control_label(value: str | None) -> str:
+    """Перевести технические подписи кнопок/полей в понятные пользователю."""
+    text = _clean(value)
+    if not text:
+        return ""
+    return _TECH_LABEL_MAP.get(text.lower(), text)
+
 
 def parse_ui_bounds(value: str) -> tuple[int, int, int, int] | None:
     """Преобразовать ``[l,t][r,b]`` в кортеж чисел."""
@@ -278,6 +306,8 @@ def element_kind(element: UiElement) -> str:
         return "панель"
     if "viewpager" in short:
         return "страница"
+    if short in _GENERIC_CONTAINER_CLASSES:
+        return "элемент"
     return element.short_class or "элемент"
 
 
@@ -340,11 +370,13 @@ def field_name(element: UiElement) -> str:
         # У EditText в text лежит введённое значение, поэтому для имени поля
         # сначала используем hint, content-desc и resource-id.
         for value in (element.hint, element.content_desc):
-            label = _clean(value)
+            label = humanize_control_label(value)
             if label:
                 return _ID_WORD_MAP.get(label.lower(), label)
         if element.resource_short:
-            label = humanize_resource_name(element.resource_short)
+            label = humanize_control_label(
+                humanize_resource_name(element.resource_short)
+            )
             if label:
                 return label
         mode = element.input_mode
@@ -358,7 +390,7 @@ def field_name(element: UiElement) -> str:
         if mode in mode_names:
             return mode_names[mode]
         return element_kind(element)
-    label = _clean(element.label)
+    label = humanize_control_label(element.label)
     if label:
         return label
     if element.resource_short:
