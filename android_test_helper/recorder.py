@@ -37,10 +37,13 @@ from .ui_hierarchy import (
     looks_like_hint,
 )
 from .ui_events import (
+    TYPE_ANNOUNCEMENT,
+    TYPE_NOTIFICATION_STATE_CHANGED,
     TYPE_VIEW_CLICKED,
     TYPE_VIEW_FOCUSED,
     TYPE_VIEW_LONG_CLICKED,
     TYPE_VIEW_TEXT_CHANGED,
+    TYPE_WINDOW_CONTENT_CHANGED,
     TYPE_WINDOW_STATE_CHANGED,
     UiEvent,
     is_keyboard_package,
@@ -67,6 +70,53 @@ _KEYBOARD_PACKAGE_MARKERS = (
     "swiftkey",
 )
 
+# Типы шагов, которым можно приписать результат (открылся диалог/сообщение).
+_RESULT_ACTIONS = ("tap", "long_press", "key", "input", "swipe", "multi")
+
+# Признаки текста сообщения/ошибки в событиях содержимого.
+_MESSAGE_MARKERS = (
+    "ошибк",
+    "неверн",
+    "не удалось",
+    "нельзя",
+    "недопустим",
+    "обязательн",
+    "заполните",
+    "введите",
+    "попробуйте",
+    "повторите",
+    "пожалуйста",
+    "не так",
+    "неполн",
+    "не найден",
+    "не может",
+    "отсутств",
+    "не поддержив",
+    "коротк",
+    "длинн",
+    "проверьте",
+    "существует",
+    "успешно",
+    "сохранен",
+    "отправлен",
+    "error",
+    "failed",
+    "invalid",
+    "required",
+    "incorrect",
+    "denied",
+    "success",
+    "something went wrong",
+    "try again",
+    "not found",
+    "unsupported",
+    "too short",
+    "too long",
+)
+
+# Классы окон, которые считаем диалогом/модальным окном, а не экраном.
+_DIALOG_CLASS_MARKERS = ("dialog", "popup", "sheet", "menu")
+
 
 class Recorder:
     """Записывает шаги и складывает скриншоты во временную папку сессии."""
@@ -83,8 +133,8 @@ class Recorder:
         temp_root: str | Path | None = None,
         package: str = "",
         ui_enabled: bool = True,
-        ui_poll_interval: float = 0.7,
-        ui_mode: str = "dump",
+        ui_poll_interval: float = 0.0,
+        ui_mode: str = "auto",
     ) -> None:
         self._client = client
         self._serial = serial
@@ -92,16 +142,19 @@ class Recorder:
         self._touch = touch
         self._screenshot_delay = max(0.0, screenshot_delay)
         self._package = (package or "").strip()
-        self._ui_mode = (
-            "events"
-            if str(ui_mode or "").strip().lower()
-            in ("events", "ui_events", "uiautomator_events")
-            else "dump"
-        )
+        raw_mode = str(ui_mode or "").strip().lower()
+        if raw_mode in ("events", "ui_events", "uiautomator_events"):
+            self._ui_mode = "events"
+        else:
+            # "auto" и всё остальное — частый опрос дерева интерфейса.
+            self._ui_mode = "dump"
+        self._events_active = False
+        self._ui_requested = bool(ui_enabled)
         # В режиме событий uiautomator dump не запускаем: на устройстве может
-        # быть только одно подключение UiAutomation.
-        self._ui_enabled = bool(ui_enabled) and self._ui_mode != "events"
-        self._ui_poll_interval = max(0.05, float(ui_poll_interval))
+        # быть только одно подключение UiAutomation. Автоматический режим
+        # работает частым опросом дерева и записывает только отличия.
+        self._ui_enabled = self._ui_requested and self._ui_mode == "dump"
+        self._ui_poll_interval = max(0.0, float(ui_poll_interval))
         self._session_dir = Path(tempfile.mkdtemp(prefix="ath_", dir=str(temp_root) if temp_root else None))
         self._steps: list[Step] = []
         self._step_lock = threading.RLock()
@@ -142,8 +195,18 @@ class Recorder:
         self._inputs_initialized = False
         self._pending_shot_ids: set[int] = set()
 
-        # --- прототип: поток accessibility-событий uiautomator events ---
+        # --- поток accessibility-событий uiautomator events ---
         self._events_starter = self._find_events_starter(client)
+        self._helper_factory = self._find_helper_factory(client)
+        self._helper_client = None
+        self._helper_active = False
+        self._helper_available = False
+        self._helper_seen = False
+        if self._helper_factory is not None:
+            try:
+                self._helper_client = self._helper_factory(self._serial)
+            except Exception:
+                self._helper_client = None
         self._events_proc = None
         self._events_thread: threading.Thread | None = None
         self._events_stop = threading.Event()
@@ -157,10 +220,11 @@ class Recorder:
         self._event_known_texts: dict[str, str] = {}
         self._events_mode_text = ""
         self._events_hint_text = ""
+        self._pending_event_results: deque[tuple[float, str]] = deque(maxlen=20)
         self._context_lock = threading.Lock()
         self._context_seq = 0
         self._context_applied_seq = 0
-        self._hybrid_lock = threading.Lock()
+        self._hybrid_lock = threading.RLock()
 
         # --- logcat с момента начала записи ---
         self._logcat_path = self._session_dir / "logcat.txt"
@@ -196,6 +260,14 @@ class Recorder:
         return None
 
     @staticmethod
+    def _find_helper_factory(client):
+        for name in ("create_helper_client",):
+            method = getattr(client, name, None)
+            if callable(method):
+                return method
+        return None
+
+    @staticmethod
     def _find_activity_fetcher(client):
         for name in ("get_foreground_activity", "get_current_activity"):
             method = getattr(client, name, None)
@@ -223,6 +295,19 @@ class Recorder:
     @property
     def last_screenshot_error(self) -> str | None:
         return self._last_screenshot_error
+
+    def _uses_events(self) -> bool:
+        """Работает ли сейчас поток accessibility-событий."""
+        return self._ui_mode == "events" and self._events_active
+
+    def _semantic_events_active(self) -> bool:
+        """Есть ли источник семантических событий (поток или APK-помощник)."""
+        return self._uses_events() or self._helper_active
+
+    def _set_helper_active(self, connected: bool) -> None:
+        self._helper_active = bool(connected)
+        if connected:
+            self._helper_seen = True
 
     @property
     def logcat_path(self) -> Path | None:
@@ -265,6 +350,9 @@ class Recorder:
             self._pending_shot_ids.clear()
             self._action_events.clear()
         self._ui_failures = 0
+        self._helper_active = False
+        self._helper_available = False
+        self._helper_seen = False
         self._tracker.reset()
         self._last_activity_poll = 0.0
         with self._context_lock:
@@ -280,6 +368,7 @@ class Recorder:
         self._event_known_texts.clear()
         self._events_mode_text = ""
         self._events_hint_text = ""
+        self._pending_event_results.clear()
         with self._step_lock:
             self._step_pre.clear()
         with self._logcat_lock:
@@ -301,6 +390,28 @@ class Recorder:
         self._start_logcat()
         self._refresh_activity()
         self._last_activity_poll = time.monotonic()
+        if self._helper_client is not None:
+            checker = getattr(self._helper_client, "is_service_enabled", None)
+            try:
+                self._helper_available = bool(checker()) if callable(checker) else False
+            except Exception:
+                self._helper_available = False
+            try:
+                self._helper_client.start(
+                    self._handle_helper_event,
+                    self._set_helper_active,
+                )
+            except Exception:
+                pass
+            if self._helper_available:
+                deadline = time.monotonic() + 1.5
+                while (
+                    not self._helper_active
+                    and time.monotonic() < deadline
+                    and not self._stop_event.is_set()
+                ):
+                    time.sleep(0.05)
+        initial = None
         if self._ui_dump is not None and (
             self._ui_enabled or self._ui_mode == "events"
         ):
@@ -313,25 +424,29 @@ class Recorder:
                 if self._ui_enabled:
                     self._process_snapshot_for_input(initial, time.monotonic())
         if self._ui_mode == "events":
-            self._start_ui_events()
+            started = self._start_ui_events()
+            if not started:
+                # Поток событий недоступен — молча работаем по дереву.
+                self._fallback_to_tree(start_monitor=False)
+                if initial is not None:
+                    self._process_snapshot_for_input(initial, time.monotonic())
         self._reader = threading.Thread(target=self._read_loop, name="ath-event-reader", daemon=True)
         self._reader.start()
         if self._ui_enabled and self._ui_dump is not None:
-            self._ui_stop = threading.Event()
-            has_initial = self._latest_snapshot()[0] is not None
-            self._ui_thread = threading.Thread(
-                target=self._ui_loop,
-                args=(has_initial, self._ui_stop),
-                name="ath-ui-monitor",
-                daemon=True,
-            )
-            self._ui_thread.start()
+            self._start_ui_monitor()
         if self._worker is None or not self._worker.is_alive():
             self._worker = threading.Thread(target=self._worker_loop, name="ath-screenshot-worker", daemon=True)
             self._worker.start()
 
     def stop(self) -> None:
         self._stop_event.set()
+        helper = self._helper_client
+        if helper is not None:
+            try:
+                helper.stop()
+            except Exception:
+                pass
+        self._helper_active = False
         self._ui_stop.set()
         self._stop_ui_events()
         self._stop_logcat()
@@ -461,10 +576,11 @@ class Recorder:
             self._steps.append(step)
             self._action_events.append((id(step), action_time))
             self._step_pre[id(step)] = (snapshot, context, action_time)
-            if self._ui_mode == "events" and gesture.action in ("tap", "long_press"):
+            if self._semantic_events_active() and gesture.action in ("tap", "long_press"):
                 self._pending_touch_steps.append((step, action_time))
         self._queue.put((step, self._screenshot_delay))
-        if self._ui_mode == "events" and gesture.action in ("tap", "long_press"):
+        self._apply_pending_event_result(step)
+        if self._semantic_events_active() and gesture.action in ("tap", "long_press"):
             now = time.monotonic()
             self._match_pending_click_to_touch(step, gesture.action, now)
             self._flush_pending_click_events(now)
@@ -473,7 +589,7 @@ class Recorder:
         snapshot, _ = self._latest_snapshot()
         element = snapshot.focused_editable() if snapshot is not None else None
         field_key = ui_field_key(element) if element is not None else ""
-        if element is None and self._ui_mode == "events":
+        if element is None and self._semantic_events_active():
             with self._step_lock:
                 event_field = self._events_field
                 event_key = self._events_field_key
@@ -483,7 +599,7 @@ class Recorder:
         with self._step_lock:
             self._record_input_locked(gesture.text, element, field_key)
             if (
-                self._ui_mode == "events"
+                self._semantic_events_active()
                 and field_key
                 and field_key == self._events_field_key
             ):
@@ -632,23 +748,24 @@ class Recorder:
         with self._step_lock:
             target.result = result
 
-    # ------------------------------------------------------------------ uiautomator events (прототип)
-    def _start_ui_events(self) -> None:
+    # ------------------------------------------------------------------ uiautomator events
+    def _start_ui_events(self) -> bool:
         starter = self._events_starter
         if starter is None:
-            return
+            return False
         try:
             proc = starter(self._serial)
         except Exception:
-            return
+            return False
         if proc is None or getattr(proc, "stdout", None) is None:
             try:
                 proc.kill()
             except Exception:
                 pass
-            return
+            return False
         self._events_proc = proc
         self._events_stop = threading.Event()
+        self._events_active = True
         self._events_thread = threading.Thread(
             target=self._ui_events_loop,
             args=(proc.stdout, self._events_stop),
@@ -656,6 +773,43 @@ class Recorder:
             daemon=True,
         )
         self._events_thread.start()
+        return True
+
+    def _start_ui_monitor(self) -> None:
+        """Запустить периодические снимки дерева (если ещё не запущены)."""
+        if self._closed or self._stop_event.is_set():
+            return
+        if not (self._ui_enabled and self._ui_dump is not None):
+            return
+        thread = self._ui_thread
+        if thread is not None and thread.is_alive():
+            return
+        self._ui_failures = 0
+        self._ui_stop = threading.Event()
+        has_initial = self._latest_snapshot()[0] is not None
+        self._ui_thread = threading.Thread(
+            target=self._ui_loop,
+            args=(has_initial, self._ui_stop),
+            name="ath-ui-monitor",
+            daemon=True,
+        )
+        self._ui_thread.start()
+
+    def _fallback_to_tree(self, start_monitor: bool = True) -> None:
+        """Молча перейти на снимки дерева, если поток событий недоступен."""
+        with self._hybrid_lock:
+            self._events_active = False
+            self._ui_enabled = self._ui_requested and self._ui_dump is not None
+            if start_monitor:
+                self._start_ui_monitor()
+
+    def _handle_events_stream_lost(self) -> None:
+        if self._ui_mode != "events" or self._closed:
+            return
+        if not self._recording or self._stop_event.is_set():
+            return
+        # Поток событий завершился сам — дальше работаем по снимкам дерева.
+        self._fallback_to_tree()
 
     def _stop_ui_events(self) -> None:
         self._events_stop.set()
@@ -690,6 +844,9 @@ class Recorder:
                 self._handle_ui_event_line(line)
         except Exception:
             pass
+        finally:
+            if not stop.is_set() and not self._stop_event.is_set():
+                self._handle_events_stream_lost()
 
     def _handle_ui_event_line(self, line: str) -> None:
         now = time.monotonic()
@@ -697,9 +854,28 @@ class Recorder:
         event = parse_uiautomator_event_line(line)
         if event is None:
             return
+        self._handle_semantic_event(event, now)
+
+    def _handle_helper_event(self, event: UiEvent) -> None:
+        if not self._recording or self._stop_event.is_set():
+            return
+        now = time.monotonic()
+        self._flush_pending_click_events(now)
+        self._handle_semantic_event(event, now)
+
+    def _handle_semantic_event(self, event: UiEvent, now: float) -> None:
         if is_keyboard_package(event.package, self._package):
             if event.event_type in (TYPE_VIEW_CLICKED, TYPE_VIEW_LONG_CLICKED):
                 self._handle_ime_click_event(event)
+            return
+        if (
+            self._package
+            and event.package
+            and event.package != self._package
+            and not event.package.startswith(
+                ("android", "com.android", "com.google.android")
+            )
+        ):
             return
         self._track_event_mode_button(event)
         self._track_event_hint_text(event)
@@ -711,6 +887,12 @@ class Recorder:
             self._handle_text_changed_event(event)
         elif event.event_type == TYPE_WINDOW_STATE_CHANGED:
             self._handle_window_state_event(event, now)
+        elif event.event_type in (
+            TYPE_WINDOW_CONTENT_CHANGED,
+            TYPE_ANNOUNCEMENT,
+            TYPE_NOTIFICATION_STATE_CHANGED,
+        ):
+            self._handle_message_event(event, now)
 
     def _track_event_mode_button(self, event: UiEvent) -> None:
         """Запомнить состояние кнопки buttonBottomPanel из событий."""
@@ -772,6 +954,99 @@ class Recorder:
         ):
             self._append_form_change_step(f"подсказка поля «{text}»")
 
+    def _looks_like_message(self, text: str, event_type: str) -> bool:
+        if event_type in (TYPE_ANNOUNCEMENT, TYPE_NOTIFICATION_STATE_CHANGED):
+            return True
+        lowered = (text or "").lower()
+        return any(marker in lowered for marker in _MESSAGE_MARKERS)
+
+    def _latest_snapshot_has_label(self, text: str) -> bool:
+        snapshot, _ = self._latest_snapshot()
+        if snapshot is None:
+            return False
+        target = " ".join((text or "").split()).lower()
+        if not target:
+            return False
+        for element in snapshot.elements:
+            label = " ".join((element.label or "").split()).lower()
+            if label and label == target:
+                return True
+        return False
+
+    def _set_recent_event_result(self, result: str, now: float) -> None:
+        """Приписать результат последнему действию или отложить его до шага."""
+        if not result:
+            return
+        with self._step_lock:
+            action_events = list(self._action_events)
+            if action_events:
+                step_id, moment = action_events[-1]
+                if now - moment <= 2.0:
+                    target = next(
+                        (step for step in self._steps if id(step) == step_id),
+                        None,
+                    )
+                    if target is not None:
+                        if target.action in _RESULT_ACTIONS and not target.result:
+                            target.result = result
+                        return
+            self._pending_event_results.append((now, result))
+            while (
+                self._pending_event_results
+                and now - self._pending_event_results[0][0] > 2.0
+            ):
+                self._pending_event_results.popleft()
+
+    def _apply_pending_event_result(self, step: Step) -> None:
+        """Дописать шагу результат, пришедший из событий чуть раньше него."""
+        if step.action not in _RESULT_ACTIONS or step.result:
+            return
+        now = time.monotonic()
+        with self._step_lock:
+            while (
+                self._pending_event_results
+                and now - self._pending_event_results[0][0] > 2.0
+            ):
+                self._pending_event_results.popleft()
+            if not self._pending_event_results:
+                return
+            step.result = self._pending_event_results[-1][1]
+            self._pending_event_results.clear()
+
+    def _handle_message_event(self, event: UiEvent, now: float) -> None:
+        """Поймать всплывающее сообщение/плашку/тост из событий."""
+        element = event.to_element()
+        if element.is_editable:
+            return
+        text = (event.text or event.content_desc or "").strip()
+        if not text or len(text) > 300:
+            return
+        if not self._looks_like_message(text, event.event_type):
+            return
+        class_lower = (event.class_name or "").lower()
+        if any(
+            marker in class_lower
+            for marker in ("button", "checkbox", "switch", "edittext")
+        ):
+            return
+        if looks_like_hint(text) and not any(
+            marker in text.lower()
+            for marker in (
+                "ошибк",
+                "неверн",
+                "не удалось",
+                "нельзя",
+                "недопустим",
+                "обязательн",
+                "коррект",
+                "заполните",
+            )
+        ):
+            return
+        if self._latest_snapshot_has_label(text):
+            return
+        self._set_recent_event_result(f"появилось сообщение «{text}»", now)
+
     def _append_form_change_step(self, change: str) -> None:
         if self._stop_event.is_set() or not self._recording:
             return
@@ -791,7 +1066,7 @@ class Recorder:
     def _schedule_hybrid_refresh(self, delay: float = 0.4) -> None:
         """В режиме событий кратко приостановить поток и снять иерархию UI."""
         if (
-            self._ui_mode != "events"
+            not self._uses_events()
             or self._ui_dump is None
             or not self._recording
             or self._stop_event.is_set()
@@ -801,10 +1076,18 @@ class Recorder:
         def task() -> None:
             if self._stop_event.wait(max(0.05, delay)):
                 return
-            if not self._recording or self._stop_event.is_set():
+            if (
+                not self._uses_events()
+                or not self._recording
+                or self._stop_event.is_set()
+            ):
                 return
             with self._hybrid_lock:
-                if not self._recording or self._stop_event.is_set():
+                if (
+                    not self._uses_events()
+                    or not self._recording
+                    or self._stop_event.is_set()
+                ):
                     return
                 self._stop_ui_events()
                 try:
@@ -817,7 +1100,8 @@ class Recorder:
                         self._apply_hybrid_snapshot(snapshot)
                 finally:
                     if self._recording and not self._stop_event.is_set():
-                        self._start_ui_events()
+                        if not self._start_ui_events():
+                            self._handle_events_stream_lost()
 
         threading.Thread(
             target=task,
@@ -882,6 +1166,7 @@ class Recorder:
                 step.description = f"Долгое нажатие: {describe_element(element)}"
             else:
                 step.description = f"Тап: {describe_element(element)}"
+        self._apply_pending_event_result(step)
 
     def _handle_click_event(self, event: UiEvent, now: float) -> None:
         action = "long_press" if event.event_type == TYPE_VIEW_LONG_CLICKED else "tap"
@@ -975,6 +1260,7 @@ class Recorder:
                 self._steps.append(step)
                 self._action_events.append((id(step), moment))
             self._queue.put((step, self._screenshot_delay))
+            self._apply_pending_event_result(step)
 
     def _set_event_field(self, element: UiElement, force_new: bool = False) -> None:
         self._enrich_event_element_from_snapshot(element)
@@ -1277,7 +1563,9 @@ class Recorder:
             self._package
             and event.package
             and event.package != self._package
-            and not event.package.startswith("android")
+            and not event.package.startswith(
+                ("android", "com.android", "com.google.android")
+            )
         ):
             return
         self._clear_event_field()
@@ -1301,23 +1589,17 @@ class Recorder:
                 name="ath-activity-refresh",
                 daemon=True,
             ).start()
-        with self._step_lock:
-            action_events = list(self._action_events)
-            steps = list(self._steps)
-        if not action_events:
-            return
-        step_id, moment = action_events[-1]
-        if now - moment > 2.0:
-            return
-        target = next((step for step in steps if id(step) == step_id), None)
-        if (
-            target is None
-            or target.raw_only
-            or target.result
-            or target.action not in ("tap", "long_press", "key")
-        ):
-            return
         context = self._tracker.context()
+        class_lower = class_short.lower()
+        if not class_lower.endswith("activity") and any(
+            marker in class_lower for marker in _DIALOG_CLASS_MARKERS
+        ):
+            title = (event.text or "").strip()
+            result = (
+                f"открылся диалог «{title}»" if title else "открылся диалог"
+            )
+            self._set_recent_event_result(result, now)
+            return
         title = (
             event.text
             or context.title
@@ -1325,18 +1607,28 @@ class Recorder:
             or class_short
         )
         if title:
-            with self._step_lock:
-                target.result = f"открылся экран «{title}»"
+            self._set_recent_event_result(f"открылся экран «{title}»", now)
 
     # ------------------------------------------------------------------ снимки интерфейса
     def _fetch_snapshot(self) -> UiSnapshot | None:
-        if self._ui_dump is None:
-            return None
-        try:
-            with self._ui_lock:
-                xml = self._ui_dump(self._serial)
-        except Exception:
-            return None
+        helper = self._helper_client
+        use_helper = helper is not None and (
+            self._helper_active or self._helper_seen or self._helper_available
+        )
+        if use_helper:
+            try:
+                with self._ui_lock:
+                    xml = helper.request_snapshot(timeout=3.0)
+            except Exception:
+                return None
+        else:
+            if self._ui_dump is None:
+                return None
+            try:
+                with self._ui_lock:
+                    xml = self._ui_dump(self._serial)
+            except Exception:
+                return None
         if not isinstance(xml, str) or not xml.strip():
             return None
         snapshot = UiSnapshot.from_xml(xml)
@@ -1445,6 +1737,11 @@ class Recorder:
             interval = self._ui_poll_interval
             if self._ui_failures >= 3:
                 interval = max(interval, 2.0)
+            if interval <= 0:
+                # Опрос идёт сразу после предыдущего dump. Небольшая уступка
+                # планировщику нужна только чтобы не выжигать CPU.
+                time.sleep(0.005)
+                continue
             if stop.wait(interval):
                 break
 
@@ -1452,9 +1749,19 @@ class Recorder:
         snapshot = self._fetch_snapshot()
         if snapshot is not None:
             self._ui_failures = 0
-            self._tracker.update_from_ui(snapshot, self._display)
-            self._store_snapshot(snapshot)
-            self._process_snapshot_for_input(snapshot, time.monotonic())
+            previous, _ = self._latest_snapshot()
+            if previous is None or not self._snapshots_equal(previous, snapshot):
+                with self._snapshot_lock:
+                    previous_entry = (
+                        self._snapshot_history[-1]
+                        if self._snapshot_history
+                        else None
+                    )
+                self._tracker.update_from_ui(snapshot, self._display)
+                self._store_snapshot(snapshot)
+                if previous_entry is not None:
+                    self._record_ui_diff(previous_entry, snapshot)
+                self._process_snapshot_for_input(snapshot, time.monotonic())
         else:
             self._ui_failures += 1
         now = time.monotonic()
@@ -1464,6 +1771,87 @@ class Recorder:
         ):
             self._last_activity_poll = now
             self._refresh_activity()
+
+    @staticmethod
+    def _snapshot_signature(snapshot: UiSnapshot) -> tuple:
+        return tuple(
+            (
+                element.package,
+                element.class_name,
+                element.resource_id,
+                element.text,
+                element.content_desc,
+                element.hint,
+                element.bounds,
+                element.clickable,
+                element.enabled,
+                element.focused,
+                element.checked,
+                element.selected,
+                element.password,
+                element.editable,
+                element.mode_text,
+            )
+            for element in snapshot.elements
+        )
+
+    def _snapshots_equal(self, first: UiSnapshot, second: UiSnapshot) -> bool:
+        return self._snapshot_signature(first) == self._snapshot_signature(second)
+
+    def _record_ui_diff(
+        self,
+        previous_entry: tuple[float, UiSnapshot, ScreenContext],
+        snapshot: UiSnapshot,
+    ) -> None:
+        _, pre_snapshot, pre_context = previous_entry
+        result = describe_ui_change(
+            pre_snapshot,
+            snapshot,
+            pre_context,
+            self._tracker.context(),
+        )
+        if not result:
+            return
+        now = time.monotonic()
+        with self._step_lock:
+            action_events = list(self._action_events)
+            if action_events and now - action_events[-1][1] <= 2.0:
+                step_id = action_events[-1][0]
+                target = next(
+                    (step for step in self._steps if id(step) == step_id),
+                    None,
+                )
+                if target is not None:
+                    if (
+                        target.action in _RESULT_ACTIONS
+                        and not target.result
+                    ):
+                        target.result = result
+                        return
+                    if (target.result or "").strip().lower() == result.lower():
+                        return
+            description = result[:1].upper() + result[1:]
+            last = self._steps[-1] if self._steps else None
+            if (
+                last is not None
+                and last.action == "ui_change"
+                and last.description == description
+            ):
+                return
+            if last is not None and (last.result or "").strip().lower() == result.lower():
+                return
+        context = self._tracker.context()
+        step = Step(
+            action="ui_change",
+            description=description,
+            timestamp=now_local(),
+            screen_title=context.title,
+            activity=context.activity,
+            fragment=context.fragment,
+        )
+        with self._step_lock:
+            self._steps.append(step)
+        self._queue.put((step, self._screenshot_delay))
 
     def _process_snapshot_for_input(self, snapshot: UiSnapshot, moment: float) -> None:
         if not self._recording or self._stop_event.is_set():
@@ -1624,6 +2012,7 @@ class Recorder:
         self._steps.append(step)
         self._action_events.append((id(step), action_time))
         self._queue_input_screenshot_locked(step)
+        self._apply_pending_event_result(step)
         return step
 
     @classmethod
@@ -1854,7 +2243,7 @@ class Recorder:
         result = describe_ui_change(
             pre_snapshot, post_snapshot, pre_context, post_context
         )
-        if result:
+        if result and not step.result:
             with self._step_lock:
                 step.result = result
 

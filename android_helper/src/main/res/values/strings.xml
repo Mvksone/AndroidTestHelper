@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">ATH Accessibility Helper</string>
+    <string name="accessibility_description">Передаёт события интерфейса в Android Test Helper</string>
+    <string name="accessibility_summary">Помощник записи действий пользователя</string>
+</resources>

@@ -28,7 +28,6 @@ class ConfigTests(unittest.TestCase):
                 package_name="com.example.app",
                 project_path="C:/repo",
                 export_dir="C:/reports",
-                ui_mode="events",
             )
             save_config(original, path)
             self.assertTrue(path.is_file())

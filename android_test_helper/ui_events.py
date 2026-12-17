@@ -1,7 +1,7 @@
 """Разбор потока ``adb shell uiautomator events`` (AccessibilityEvent).
 
-Прототип альтернативного источника семантики: события дают тип действия
-(клик, изменение текста, смена окна), класс, текст и content-description,
+Основной источник семантики действий: события дают тип действия (клик,
+изменение текста, смена окна), класс, текст и content-description,
 но не содержат resource-id и границ элементов.
 """
 
@@ -30,6 +30,9 @@ TYPE_VIEW_TEXT_CHANGED = "TYPE_VIEW_TEXT_CHANGED"
 TYPE_VIEW_FOCUSED = "TYPE_VIEW_FOCUSED"
 TYPE_WINDOW_STATE_CHANGED = "TYPE_WINDOW_STATE_CHANGED"
 TYPE_VIEW_SCROLLED = "TYPE_VIEW_SCROLLED"
+TYPE_WINDOW_CONTENT_CHANGED = "TYPE_WINDOW_CONTENT_CHANGED"
+TYPE_ANNOUNCEMENT = "TYPE_ANNOUNCEMENT"
+TYPE_NOTIFICATION_STATE_CHANGED = "TYPE_NOTIFICATION_STATE_CHANGED"
 
 _KEYBOARD_PACKAGE_MARKERS = (
     "inputmethod",
@@ -59,6 +62,15 @@ class UiEvent:
     enabled: bool = True
     timestamp: str = ""
     raw_line: str = ""
+    resource_id: str = ""
+    bounds: tuple[int, int, int, int] = (0, 0, 0, 0)
+    clickable: bool = False
+    editable: bool = False
+    focused: bool = False
+    checked: bool = False
+    selected: bool = False
+    scrollable: bool = False
+    window_id: int = 0
 
     @property
     def short_class(self) -> str:
@@ -70,11 +82,17 @@ class UiEvent:
             class_name=self.class_name,
             text=self.text,
             content_desc=self.content_desc,
-            bounds=(0, 0, 0, 0),
+            resource_id=self.resource_id,
+            bounds=self.bounds,
             password=self.is_password,
             enabled=self.enabled,
-            clickable=self.event_type in (TYPE_VIEW_CLICKED, TYPE_VIEW_LONG_CLICKED),
-            focused=self.event_type == TYPE_VIEW_FOCUSED,
+            clickable=self.clickable
+            or self.event_type in (TYPE_VIEW_CLICKED, TYPE_VIEW_LONG_CLICKED),
+            focused=self.focused or self.event_type == TYPE_VIEW_FOCUSED,
+            editable=self.editable,
+            checked=self.checked,
+            selected=self.selected,
+            scrollable=self.scrollable,
         )
 
 

@@ -12,3 +12,8 @@ exports/
 tmp/
 bugreport_*/
 *.log
+
+# Сборка отдельного APK-помощника
+android_helper/.gradle/
+android_helper/build/
+android_helper/local.properties

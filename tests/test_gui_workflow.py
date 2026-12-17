@@ -203,6 +203,8 @@ class GuiWorkflowTests(unittest.TestCase):
                 )
                 try:
                     self.assertFalse(app._recording)
+                    # Выбор режима захвата UI тестировщику недоступен и не нужен.
+                    self.assertFalse(hasattr(app, "ui_mode_combo"))
                     self.assertEqual(str(app.start_button["state"]), "normal")
                     self.assertEqual(str(app.stop_button["state"]), "disabled")
 

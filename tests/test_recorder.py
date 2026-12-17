@@ -13,6 +13,7 @@ from android_test_helper.recorder import Recorder
 from android_test_helper.report import humanize_step
 from android_test_helper.screen_context import parse_logcat_line
 from android_test_helper.ui_hierarchy import field_key as ui_field_key
+from android_test_helper.ui_events import TYPE_VIEW_CLICKED, UiEvent
 
 PNG = b"\x89PNG\r\n\x1a\n" + b"fake-png"
 DISPLAY = DisplayInfo(1080, 2400, 0)
@@ -227,6 +228,61 @@ class HybridUiFakeAdb(UiEventsFakeAdb):
     def dump_ui_hierarchy(self, serial: str) -> str:
         self.dump_calls += 1
         return self.ui_xml
+
+
+class BrokenEventsUiFakeAdb(UiFakeAdb):
+    """uiautomator events на устройстве не поддерживается."""
+
+    def start_uiautomator_events(self, serial: str):
+        raise RuntimeError("uiautomator events unavailable")
+
+
+class DyingEventsUiFakeAdb(HybridUiFakeAdb):
+    """Поток событий сразу завершается уже после запуска записи."""
+
+    def start_uiautomator_events(self, serial: str):
+        proc = EndingProc([])
+        self.events_procs.append(proc)
+        return proc
+
+
+class FakeHelper:
+    def __init__(self, xml_getter, enabled: bool = True) -> None:
+        self.xml_getter = xml_getter
+        self.enabled = enabled
+        self.on_event = None
+        self.on_state = None
+        self.started = False
+        self.stopped = False
+        self.snapshot_calls = 0
+
+    def is_service_enabled(self) -> bool:
+        return self.enabled
+
+    def start(self, on_event, on_state=None) -> None:
+        self.on_event = on_event
+        self.on_state = on_state
+        self.started = True
+        if on_state is not None:
+            on_state(True)
+
+    def stop(self) -> None:
+        self.stopped = True
+        if self.on_state is not None:
+            self.on_state(False)
+
+    def request_snapshot(self, timeout: float = 3.0):
+        self.snapshot_calls += 1
+        return self.xml_getter()
+
+
+class HelperUiFakeAdb(UiFakeAdb):
+    def __init__(self, ui_xml: str, helper_enabled: bool = True, **kwargs) -> None:
+        super().__init__(ui_xml, **kwargs)
+        self.helper = FakeHelper(lambda: self.ui_xml, enabled=helper_enabled)
+
+    def create_helper_client(self, serial: str):
+        return self.helper
 
 
 def wait_until(predicate, timeout: float = 3.0) -> bool:
@@ -1334,6 +1390,459 @@ class RecorderTests(unittest.TestCase):
                     "В поле «Введите кол-во» (режим: список) ввел значение «EU»",
                 )
                 self.assertGreaterEqual(adb.dump_calls, 1)
+            finally:
+                recorder.close()
+
+    def test_auto_mode_polls_tree_without_events(self) -> None:
+        click_event = (
+            "12-15 13:52:25.123 EventType: TYPE_VIEW_CLICKED; EventTime: 185419; "
+            "PackageName: com.example.app; MovementGranularity: 0; Action: 0; "
+            "[ ClassName: android.widget.Button; Text: [Войти]; "
+            "ContentDescription: null; IsEnabled: true; IsPassword: false; ]"
+        )
+        with tempfile.TemporaryDirectory(prefix="ath_rec_") as tmp:
+            adb = HybridUiFakeAdb(BUTTON_XML, [click_event])
+            recorder = Recorder(
+                adb,
+                "emulator-5554",
+                DISPLAY,
+                TOUCH,
+                screenshot_delay=0.01,
+                temp_root=tmp,
+                package="com.example.app",
+            )
+            try:
+                recorder.start()
+                self.assertTrue(
+                    wait_until(
+                        lambda: recorder.step_count() == 1
+                        and "кнопка «Войти»" in recorder.snapshot_steps()[0].description
+                    )
+                )
+                step = recorder.snapshot_steps()[0]
+                self.assertFalse(step.raw_only)
+                self.assertEqual(humanize_step(step), "Нажал на кнопку «Войти»")
+                self.assertEqual(adb.events_procs, [])
+                self.assertTrue(wait_until(lambda: adb.dump_calls >= 2))
+            finally:
+                recorder.close()
+
+    def test_poll_records_ui_difference_once(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="ath_rec_") as tmp:
+            adb = UiFakeAdb(BUTTON_XML, lines=[])
+            recorder = Recorder(
+                adb,
+                "emulator-5554",
+                DISPLAY,
+                TOUCH,
+                screenshot_delay=0.01,
+                temp_root=tmp,
+                package="com.example.app",
+                ui_poll_interval=0.02,
+            )
+            try:
+                recorder.start()
+                self.assertTrue(wait_until(lambda: adb.dump_calls >= 3))
+                self.assertEqual(recorder.step_count(), 0)
+                adb.ui_xml = screen_xml("Главная")
+                self.assertTrue(
+                    wait_until(
+                        lambda: any(
+                            step.action == "ui_change"
+                            and "Главная" in step.description
+                            for step in recorder.snapshot_steps()
+                        )
+                    )
+                )
+                changes = [
+                    step
+                    for step in recorder.snapshot_steps()
+                    if step.action == "ui_change"
+                ]
+                self.assertEqual(len(changes), 1)
+            finally:
+                recorder.close()
+
+    def test_poll_merges_text_changes_into_one_input_step(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="ath_rec_") as tmp:
+            adb = UiFakeAdb(field_xml(""), lines=[])
+            recorder = Recorder(
+                adb,
+                "emulator-5554",
+                DISPLAY,
+                TOUCH,
+                screenshot_delay=0.01,
+                temp_root=tmp,
+                package="com.example.app",
+                ui_poll_interval=0.02,
+            )
+            try:
+                recorder.start()
+                self.assertTrue(wait_until(lambda: recorder._inputs_initialized))
+                for value in ("П", "Пр", "Привет"):
+                    adb.ui_xml = field_xml(value)
+                    self.assertTrue(
+                        wait_until(
+                            lambda current=value: any(
+                                step.action == "input"
+                                and step.input_text == current
+                                for step in recorder.snapshot_steps()
+                            )
+                        )
+                    )
+                inputs = [
+                    step
+                    for step in recorder.snapshot_steps()
+                    if step.action == "input"
+                ]
+                self.assertEqual(len(inputs), 1)
+                self.assertEqual(inputs[0].input_text, "Привет")
+            finally:
+                recorder.close()
+
+    def test_poll_records_dialog_appearing_on_form(self) -> None:
+        form_xml = hierarchy_xml(
+            '<node text="" hint="Email" resource-id="com.example.app:id/email" '
+            'class="android.widget.EditText" package="com.example.app" '
+            'bounds="[60,400][1020,500]" />'
+        )
+        dialog_xml = hierarchy_xml(
+            '<node text="" hint="Email" resource-id="com.example.app:id/email" '
+            'class="android.widget.EditText" package="com.example.app" '
+            'bounds="[60,400][1020,500]" />'
+            '<node text="Ошибка" resource-id="android:id/alertTitle" '
+            'class="android.widget.TextView" package="com.example.app" '
+            'bounds="[100,800][900,900]" />'
+            '<node text="Неверный пароль" resource-id="android:id/message" '
+            'class="android.widget.TextView" package="com.example.app" '
+            'bounds="[100,900][900,1000]" />'
+            '<node text="" hint="Повторите ввод" '
+            'resource-id="com.example.app:id/retry" '
+            'class="android.widget.EditText" package="com.example.app" '
+            'bounds="[100,1000][900,1100]" />'
+            '<node text="ОК" resource-id="android:id/button1" '
+            'class="android.widget.Button" package="com.example.app" '
+            'clickable="true" bounds="[700,1200][900,1300]" />'
+        )
+        with tempfile.TemporaryDirectory(prefix="ath_rec_") as tmp:
+            adb = UiFakeAdb(form_xml, lines=[])
+            recorder = Recorder(
+                adb,
+                "emulator-5554",
+                DISPLAY,
+                TOUCH,
+                screenshot_delay=0.01,
+                temp_root=tmp,
+                package="com.example.app",
+                ui_poll_interval=0.02,
+            )
+            try:
+                recorder.start()
+                self.assertTrue(wait_until(lambda: recorder._inputs_initialized))
+                adb.ui_xml = dialog_xml
+                self.assertTrue(
+                    wait_until(
+                        lambda: any(
+                            step.action == "ui_change"
+                            and step.description
+                            == "Открылся диалог «Ошибка»"
+                            for step in recorder.snapshot_steps()
+                        )
+                    )
+                )
+            finally:
+                recorder.close()
+
+    def test_auto_mode_ignores_broken_events_stream(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="ath_rec_") as tmp:
+            adb = BrokenEventsUiFakeAdb(BUTTON_XML)
+            recorder = Recorder(
+                adb,
+                "emulator-5554",
+                DISPLAY,
+                TOUCH,
+                screenshot_delay=0.01,
+                temp_root=tmp,
+                package="com.example.app",
+            )
+            try:
+                recorder.start()
+                self.assertTrue(
+                    wait_until(
+                        lambda: recorder.step_count() == 1
+                        and "кнопка «Войти»" in recorder.snapshot_steps()[0].description
+                    )
+                )
+                step = recorder.snapshot_steps()[0]
+                self.assertFalse(step.raw_only)
+                self.assertGreaterEqual(adb.dump_calls, 1)
+            finally:
+                recorder.close()
+
+    def test_events_mode_switches_to_tree_when_event_stream_ends(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="ath_rec_") as tmp:
+            adb = DyingEventsUiFakeAdb(BUTTON_XML, [])
+            recorder = Recorder(
+                adb,
+                "emulator-5554",
+                DISPLAY,
+                TOUCH,
+                screenshot_delay=0.01,
+                temp_root=tmp,
+                package="com.example.app",
+                ui_mode="events",
+            )
+            try:
+                recorder.start()
+                self.assertTrue(wait_until(lambda: recorder._ui_enabled))
+                self.assertTrue(
+                    wait_until(
+                        lambda: recorder.step_count() == 1
+                        and "кнопка «Войти»" in recorder.snapshot_steps()[0].description
+                    )
+                )
+                self.assertFalse(recorder.snapshot_steps()[0].raw_only)
+            finally:
+                recorder.close()
+
+    def test_helper_snapshots_replace_uiautomator_dump(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="ath_rec_") as tmp:
+            adb = HelperUiFakeAdb(BUTTON_XML, lines=[])
+            recorder = Recorder(
+                adb,
+                "emulator-5554",
+                DISPLAY,
+                TOUCH,
+                screenshot_delay=0.01,
+                temp_root=tmp,
+                package="com.example.app",
+                ui_poll_interval=0.02,
+            )
+            try:
+                recorder.start()
+                self.assertTrue(
+                    wait_until(lambda: adb.helper.snapshot_calls >= 2)
+                )
+                self.assertEqual(adb.dump_calls, 0)
+                self.assertTrue(recorder._helper_active)
+            finally:
+                recorder.close()
+
+    def test_helper_click_creates_user_step_without_getevent(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="ath_rec_") as tmp:
+            adb = HelperUiFakeAdb(BUTTON_XML, lines=[])
+            recorder = Recorder(
+                adb,
+                "emulator-5554",
+                DISPLAY,
+                TOUCH,
+                screenshot_delay=0.01,
+                temp_root=tmp,
+                package="com.example.app",
+            )
+            try:
+                recorder.start()
+                adb.helper.on_event(
+                    UiEvent(
+                        event_type=TYPE_VIEW_CLICKED,
+                        package="com.example.app",
+                        class_name="android.widget.Button",
+                        text="Войти",
+                        resource_id="com.example.app:id/login_button",
+                        bounds=(100, 1000, 980, 1400),
+                        clickable=True,
+                    )
+                )
+                self.assertTrue(
+                    wait_until(
+                        lambda: recorder.step_count() == 1
+                        and "кнопка «Войти»"
+                        in recorder.snapshot_steps()[0].description
+                    )
+                )
+                step = recorder.snapshot_steps()[0]
+                self.assertFalse(step.raw_only)
+                self.assertIn(
+                    "resource-id: com.example.app:id/login_button",
+                    step.description,
+                )
+            finally:
+                recorder.close()
+
+    def test_helper_click_does_not_duplicate_getevent_tap(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="ath_rec_") as tmp:
+            adb = HelperUiFakeAdb(BUTTON_XML)
+            recorder = Recorder(
+                adb,
+                "emulator-5554",
+                DISPLAY,
+                TOUCH,
+                screenshot_delay=0.01,
+                temp_root=tmp,
+                package="com.example.app",
+            )
+            try:
+                recorder.start()
+                self.assertTrue(wait_until(lambda: recorder.step_count() == 1))
+                adb.helper.on_event(
+                    UiEvent(
+                        event_type=TYPE_VIEW_CLICKED,
+                        package="com.example.app",
+                        class_name="android.widget.Button",
+                        text="Войти",
+                        resource_id="com.example.app:id/login_button",
+                        bounds=(100, 1000, 980, 1400),
+                        clickable=True,
+                    )
+                )
+                time.sleep(0.3)
+                self.assertEqual(recorder.step_count(), 1)
+                self.assertIn("кнопка «Войти»", recorder.snapshot_steps()[0].description)
+            finally:
+                recorder.close()
+
+    def test_helper_text_input_is_merged(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="ath_rec_") as tmp:
+            adb = HelperUiFakeAdb(BUTTON_XML, lines=[])
+            recorder = Recorder(
+                adb,
+                "emulator-5554",
+                DISPLAY,
+                TOUCH,
+                screenshot_delay=0.01,
+                temp_root=tmp,
+                package="com.example.app",
+            )
+            try:
+                recorder.start()
+                adb.helper.on_event(
+                    UiEvent(
+                        event_type="TYPE_VIEW_FOCUSED",
+                        package="com.example.app",
+                        class_name="android.widget.EditText",
+                        content_desc="Пароль",
+                        resource_id="com.example.app:id/password_input",
+                        bounds=(60, 1000, 1020, 1400),
+                        editable=True,
+                        focused=True,
+                        is_password=True,
+                    )
+                )
+                for text in ("2", "22"):
+                    adb.helper.on_event(
+                        UiEvent(
+                            event_type="TYPE_VIEW_TEXT_CHANGED",
+                            package="com.example.app",
+                            class_name="android.widget.EditText",
+                            text=text,
+                            content_desc="Пароль",
+                            resource_id="com.example.app:id/password_input",
+                            bounds=(60, 1000, 1020, 1400),
+                            editable=True,
+                            is_password=True,
+                        )
+                    )
+                self.assertTrue(
+                    wait_until(
+                        lambda: any(
+                            step.action == "input" and step.input_text == "22"
+                            for step in recorder.snapshot_steps()
+                        )
+                    )
+                )
+                inputs = [
+                    step
+                    for step in recorder.snapshot_steps()
+                    if step.action == "input"
+                ]
+                self.assertEqual(len(inputs), 1)
+                self.assertEqual(inputs[0].input_text, "22")
+            finally:
+                recorder.close()
+
+    def test_events_mode_records_dialog_result(self) -> None:
+        dialog_event = (
+            "12-15 13:52:25.500 EventType: TYPE_WINDOW_STATE_CHANGED; "
+            "EventTime: 20; PackageName: com.example.app; "
+            "[ ClassName: android.app.Dialog; Text: [Ошибка]; "
+            "ContentDescription: null; IsEnabled: true; IsPassword: false; ]"
+        )
+        with tempfile.TemporaryDirectory(prefix="ath_rec_") as tmp:
+            recorder = Recorder(
+                FakeAdb(lines=[]),
+                "emulator-5554",
+                DISPLAY,
+                TOUCH,
+                screenshot_delay=0.01,
+                temp_root=tmp,
+                package="com.example.app",
+                ui_mode="events",
+            )
+            try:
+                step = Step("tap", "Тап")
+                recorder._steps.append(step)
+                recorder._action_events.append((id(step), time.monotonic()))
+                recorder._handle_ui_event_line(dialog_event)
+                self.assertEqual(
+                    recorder.snapshot_steps()[0].result,
+                    "открылся диалог «Ошибка»",
+                )
+            finally:
+                recorder.close()
+
+    def test_events_mode_records_error_banner_result(self) -> None:
+        banner_event = (
+            "12-15 13:52:25.500 EventType: TYPE_WINDOW_CONTENT_CHANGED; "
+            "EventTime: 21; PackageName: com.example.app; "
+            "[ ClassName: android.widget.TextView; Text: [Неверный пароль]; "
+            "ContentDescription: null; IsEnabled: true; IsPassword: false; ]"
+        )
+        with tempfile.TemporaryDirectory(prefix="ath_rec_") as tmp:
+            recorder = Recorder(
+                FakeAdb(lines=[]),
+                "emulator-5554",
+                DISPLAY,
+                TOUCH,
+                screenshot_delay=0.01,
+                temp_root=tmp,
+                package="com.example.app",
+                ui_mode="events",
+            )
+            try:
+                step = Step("tap", "Тап")
+                recorder._steps.append(step)
+                recorder._action_events.append((id(step), time.monotonic()))
+                recorder._handle_ui_event_line(banner_event)
+                self.assertEqual(
+                    recorder.snapshot_steps()[0].result,
+                    "появилось сообщение «Неверный пароль»",
+                )
+            finally:
+                recorder.close()
+
+    def test_events_mode_waits_for_step_before_banner_result(self) -> None:
+        banner_event = (
+            "12-15 13:52:25.500 EventType: TYPE_ANNOUNCEMENT; "
+            "EventTime: 22; PackageName: com.example.app; "
+            "[ ClassName: android.widget.TextView; Text: [Неверный пароль]; "
+            "ContentDescription: null; IsEnabled: true; IsPassword: false; ]"
+        )
+        with tempfile.TemporaryDirectory(prefix="ath_rec_") as tmp:
+            recorder = Recorder(
+                FakeAdb(lines=[]),
+                "emulator-5554",
+                DISPLAY,
+                TOUCH,
+                screenshot_delay=0.01,
+                temp_root=tmp,
+                package="com.example.app",
+                ui_mode="events",
+            )
+            try:
+                recorder._handle_ui_event_line(banner_event)
+                step = Step("tap", "Тап")
+                recorder._apply_pending_event_result(step)
+                self.assertEqual(step.result, "появилось сообщение «Неверный пароль»")
             finally:
                 recorder.close()
 

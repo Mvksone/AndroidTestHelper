@@ -212,3 +212,9 @@ class AdbClient:
             raise AdbError(f"adb не найден по пути: {self.adb_path}") from exc
         except OSError as exc:
             raise AdbError(f"Не удалось запустить получение событий getevent: {exc}") from exc
+
+    def create_helper_client(self, serial: str):
+        """Клиент отдельного APK-помощника; подключается в фоне, если он есть."""
+        from .helper_client import HelperClient
+
+        return HelperClient(self.adb_path, serial)

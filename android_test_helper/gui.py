@@ -39,10 +39,6 @@ WARN = "#B45309"
 PRIMARY = "#2563EB"
 SELECT = "#DBEAFE"
 FONT = "Segoe UI"
-UI_MODE_LABELS = (
-    "Дерево (uiautomator dump)",
-    "События (uiautomator events, прототип)",
-)
 
 
 class AndroidTestHelperApp:
@@ -383,20 +379,6 @@ class AndroidTestHelperApp:
         self.project_entry.bind("<Return>", self._on_project_event)
         self.project_entry.bind("<FocusOut>", self._on_project_event)
 
-        label("Захват UI", 4)
-        ui_mode_row = tk.Frame(body, bg=CARD)
-        ui_mode_row.grid(row=4, column=1, sticky="ew", pady=3)
-        ui_mode_row.grid_columnconfigure(0, weight=1)
-        self.ui_mode_var = tk.StringVar()
-        self.ui_mode_combo = ttk.Combobox(
-            ui_mode_row,
-            textvariable=self.ui_mode_var,
-            state="readonly",
-            values=UI_MODE_LABELS,
-            font=(FONT, 10),
-        )
-        self.ui_mode_combo.grid(row=0, column=0, sticky="ew")
-
         hint = tk.Label(
             body,
             text="↻ — обновить данные с устройства, «…» — выбрать файл или папку.",
@@ -407,7 +389,7 @@ class AndroidTestHelperApp:
             justify="left",
             wraplength=330,
         )
-        hint.grid(row=5, column=0, columnspan=2, sticky="w", pady=(3, 0))
+        hint.grid(row=4, column=0, columnspan=2, sticky="w", pady=(3, 0))
 
         self._settings_widgets = [
             self.adb_entry,
@@ -418,7 +400,6 @@ class AndroidTestHelperApp:
             self.package_refresh_button,
             self.project_entry,
             self.project_browse_button,
-            self.ui_mode_combo,
         ]
 
     def _build_header_card(self, parent: tk.Widget) -> None:
@@ -595,7 +576,6 @@ class AndroidTestHelperApp:
         self.adb_var.set(self.config.adb_path)
         self.package_var.set(self.config.package_name)
         self.project_var.set(self.config.project_path)
-        self.ui_mode_var.set(self._ui_mode_label(self.config.ui_mode))
         self._selected_serial = self.config.device_serial
         self._active_package = self.config.package_name.strip()
         self._active_project = self.config.project_path.strip()
@@ -609,21 +589,10 @@ class AndroidTestHelperApp:
         self.config.device_serial = self._selected_serial
         self.config.package_name = self.package_var.get().strip()
         self.config.project_path = self.project_var.get().strip()
-        self.config.ui_mode = self._selected_ui_mode()
         try:
             save_config(self.config, self._config_path)
         except OSError as exc:
             self._set_message(f"Не удалось сохранить настройки: {exc}", "warning")
-
-    @staticmethod
-    def _ui_mode_label(mode: str) -> str:
-        if (mode or "").strip().lower() == "events":
-            return UI_MODE_LABELS[1]
-        return UI_MODE_LABELS[0]
-
-    def _selected_ui_mode(self) -> str:
-        value = self.ui_mode_var.get() if hasattr(self, "ui_mode_var") else ""
-        return "events" if value == UI_MODE_LABELS[1] else "dump"
 
     def _startup(self) -> None:
         if self._closed:
@@ -1011,7 +980,6 @@ class AndroidTestHelperApp:
     def start_recording(self) -> None:
         if self._closed or self._recording or self._busy:
             return
-        ui_mode = self._selected_ui_mode()
         raw_adb = self.adb_var.get().strip()
         resolved_adb = resolve_adb(raw_adb) if raw_adb else None
         if resolved_adb is None:
@@ -1085,7 +1053,7 @@ class AndroidTestHelperApp:
                 display,
                 touch,
                 package=package,
-                ui_mode=ui_mode,
+                ui_mode="auto",
             )
             try:
                 recorder.start()
@@ -1600,7 +1568,7 @@ class AndroidTestHelperApp:
             return
         settings_enabled = self._settings_editable()
         for widget in self._settings_widgets:
-            if widget is self.device_combo or widget is self.ui_mode_combo:
+            if widget is self.device_combo:
                 widget.configure(state="readonly" if settings_enabled else "disabled")
             else:
                 widget.configure(state="normal" if settings_enabled else "disabled")

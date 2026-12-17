@@ -11,6 +11,8 @@ from android_test_helper.screen_context import (
     activity_short,
     describe_ui_change,
     detect_form_change,
+    detect_new_dialog,
+    detect_new_elements,
     detect_new_message,
     format_context,
     fragment_short,
@@ -182,6 +184,89 @@ class ChangeDetectionTests(unittest.TestCase):
         )
         self.assertEqual(result, "появилось сообщение «Неверный пароль»")
 
+    def test_new_error_banner_without_resource_id(self) -> None:
+        pre = UiSnapshot.from_xml(TITLE_XML)
+        post_snapshot = UiSnapshot.from_xml(hierarchy(
+            '<node text="Неверный пароль" resource-id="" '
+            'class="android.widget.TextView" package="com.example.app" '
+            'bounds="[60,1800][1020,1900]" />'
+        ))
+        self.assertEqual(
+            detect_new_message(pre, post_snapshot), "Неверный пароль"
+        )
+
+    def test_new_element_is_described(self) -> None:
+        pre = UiSnapshot.from_xml(TITLE_XML)
+        post_snapshot = UiSnapshot.from_xml(hierarchy(
+            '<node text="Промокод" resource-id="" '
+            'class="android.widget.TextView" package="com.example.app" '
+            'bounds="[60,600][1020,700]" />'
+        ))
+        self.assertEqual(detect_new_elements(pre, post_snapshot), ["Промокод"])
+        self.assertEqual(
+            describe_ui_change(
+                pre,
+                post_snapshot,
+                ScreenContext(title="Вход"),
+                ScreenContext(title="Вход"),
+            ),
+            "появился элемент «Промокод»",
+        )
+
+    def test_new_dialog_is_described(self) -> None:
+        pre = UiSnapshot.from_xml(TITLE_XML)
+        post_snapshot = UiSnapshot.from_xml(hierarchy(
+            '<node text="Ошибка" resource-id="android:id/alertTitle" '
+            'class="android.widget.TextView" package="com.example.app" '
+            'bounds="[100,800][900,900]" />'
+            '<node text="Неверный пароль" resource-id="android:id/message" '
+            'class="android.widget.TextView" package="com.example.app" '
+            'bounds="[100,900][900,1000]" />'
+        ))
+        self.assertEqual(detect_new_dialog(pre, post_snapshot), "Ошибка")
+        self.assertEqual(
+            describe_ui_change(
+                pre,
+                post_snapshot,
+                ScreenContext(title="Вход"),
+                ScreenContext(title="Ошибка"),
+            ),
+            "открылся диалог «Ошибка»",
+        )
+
+    def test_dialog_on_form_with_field_is_described(self) -> None:
+        pre = UiSnapshot.from_xml(hierarchy(
+            '<node text="Email" resource-id="com.example.app:id/email" '
+            'class="android.widget.EditText" package="com.example.app" '
+            'bounds="[60,400][1020,500]" />'
+        ))
+        post = UiSnapshot.from_xml(hierarchy(
+            '<node text="Email" resource-id="com.example.app:id/email" '
+            'class="android.widget.EditText" package="com.example.app" '
+            'bounds="[60,400][1020,500]" />'
+            '<node text="Ошибка" resource-id="android:id/alertTitle" '
+            'class="android.widget.TextView" package="com.example.app" '
+            'bounds="[100,800][900,900]" />'
+            '<node text="Неверный пароль" resource-id="android:id/message" '
+            'class="android.widget.TextView" package="com.example.app" '
+            'bounds="[100,900][900,1000]" />'
+            '<node text="Повторите ввод" resource-id="com.example.app:id/retry" '
+            'class="android.widget.EditText" package="com.example.app" '
+            'bounds="[100,1000][900,1100]" />'
+            '<node text="ОК" resource-id="android:id/button1" '
+            'class="android.widget.Button" package="com.example.app" '
+            'clickable="true" bounds="[700,1200][900,1300]" />'
+        ))
+        self.assertEqual(
+            describe_ui_change(
+                pre,
+                post,
+                ScreenContext(title="Форма"),
+                ScreenContext(title="Ошибка"),
+            ),
+            "открылся диалог «Ошибка»",
+        )
+
     def test_form_mode_and_hint_change(self) -> None:
         def form_xml(button_text: str, hint: str) -> str:
             return hierarchy(
@@ -197,20 +282,42 @@ class ChangeDetectionTests(unittest.TestCase):
         pre = UiSnapshot.from_xml(form_xml("SelectList", "Выберите партию"))
         post = UiSnapshot.from_xml(form_xml("Input", "Введите кол-во"))
         change = detect_form_change(pre, post)
-        self.assertTrue(change.startswith("форма изменилась: режим поля"))
+        self.assertEqual(
+            change,
+            "у поля «Введите кол-во»: режим «список» → «ввод»",
+        )
         result = describe_ui_change(
             pre,
             post,
             ScreenContext(title="Экран"),
             ScreenContext(title="Экран"),
         )
-        self.assertIn("форма изменилась", result)
+        self.assertEqual(result, change)
 
         same_mode = UiSnapshot.from_xml(form_xml("Input", "Введите кол-во"))
         changed_hint = UiSnapshot.from_xml(form_xml("Input", "Введите объект хранения"))
         self.assertEqual(
             detect_form_change(same_mode, changed_hint),
-            "форма изменилась: подсказка поля «Введите объект хранения»",
+            "у поля «Введите объект хранения»: подсказка "
+            "«Введите кол-во» → «Введите объект хранения»",
+        )
+
+    def test_form_field_added_is_described(self) -> None:
+        pre = UiSnapshot.from_xml(hierarchy(
+            '<node text="Email" resource-id="com.example.app:id/email" '
+            'class="android.widget.EditText" package="com.example.app" '
+            'bounds="[60,400][1020,500]" />'
+        ))
+        post = UiSnapshot.from_xml(hierarchy(
+            '<node text="Email" resource-id="com.example.app:id/email" '
+            'class="android.widget.EditText" package="com.example.app" '
+            'bounds="[60,400][1020,500]" />'
+            '<node text="" hint="Код из SMS" resource-id="com.example.app:id/sms_code" '
+            'class="android.widget.EditText" package="com.example.app" '
+            'bounds="[60,600][1020,700]" />'
+        ))
+        self.assertEqual(
+            detect_form_change(pre, post), "появилось поле «Код из SMS»"
         )
 
 

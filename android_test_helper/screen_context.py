@@ -6,7 +6,13 @@ import re
 import threading
 from dataclasses import dataclass
 
-from .ui_hierarchy import UiSnapshot, detect_screen_title, looks_like_hint
+from .ui_hierarchy import (
+    UiSnapshot,
+    detect_screen_title,
+    element_key,
+    field_name,
+    looks_like_hint,
+)
 
 _COMPONENT_RE = re.compile(
     r"(?<![\w.])([A-Za-z][\w]*(?:\.[\w]+)+)/(\.[A-Za-z0-9_$.]+|[A-Za-z0-9_$.]+)"
@@ -228,15 +234,51 @@ def detect_new_message(pre: UiSnapshot | None, post: UiSnapshot | None) -> str:
         "error_text",
         "textinput_error",
     )
+    text_markers = (
+        "ошибк",
+        "неверн",
+        "не удалось",
+        "недопустим",
+        "обязательн",
+        "заполните",
+        "коррект",
+        "попробуйте",
+        "повторите",
+        "пожалуйста",
+        "не так",
+        "неполн",
+        "не найден",
+        "не может",
+        "отсутств",
+        "не поддержив",
+        "коротк",
+        "длинн",
+        "проверьте",
+        "существует",
+        "error",
+        "failed",
+        "invalid",
+        "required",
+        "incorrect",
+        "denied",
+        "something went wrong",
+        "try again",
+        "not found",
+        "unsupported",
+        "too short",
+        "too long",
+    )
     for element in post.elements:
         label = " ".join((element.label or "").split())
         if not label or label in previous or element.is_editable:
             continue
         resource_lower = (element.resource_id or "").lower()
         class_lower = (element.class_name or "").lower()
+        label_lower = label.lower()
         if not (
             any(marker in resource_lower for marker in markers)
             or any(marker in class_lower for marker in ("dialog", "snackbar", "toast"))
+            or any(marker in label_lower for marker in text_markers)
         ):
             continue
         short = element.short_class.lower()
@@ -244,6 +286,97 @@ def detect_new_message(pre: UiSnapshot | None, post: UiSnapshot | None) -> str:
             continue
         return label
     return ""
+
+
+def detect_new_elements(
+    pre: UiSnapshot | None,
+    post: UiSnapshot | None,
+    limit: int = 3,
+) -> list[str]:
+    """Найти новые видимые элементы, появившиеся после предыдущего снимка."""
+    if post is None:
+        return []
+    previous = _normalized_labels(pre)
+    ignored_packages = (
+        "systemui",
+        "inputmethod",
+        "keyboard",
+        "gboard",
+        "honeyboard",
+        "swiftkey",
+    )
+    labels: list[str] = []
+    for element in post.elements:
+        if element.is_editable:
+            continue
+        label = " ".join((element.label or "").split())
+        if not label or label in previous:
+            continue
+        package_lower = (element.package or "").lower()
+        class_lower = (element.class_name or "").lower()
+        if any(marker in package_lower for marker in ignored_packages):
+            continue
+        if any(marker in class_lower for marker in ignored_packages):
+            continue
+        if label not in labels:
+            labels.append(label)
+        if len(labels) >= limit:
+            break
+    return labels
+
+
+def detect_new_dialog(pre: UiSnapshot | None, post: UiSnapshot | None) -> str:
+    """Найти заголовок нового диалога/модального окна из разницы снимков."""
+    if post is None:
+        return ""
+    previous = _normalized_labels(pre)
+    markers = ("dialog", "alert", "popup", "sheet", "modal")
+    previous_keys = {element_key(element) for element in (pre.elements if pre else [])}
+    new_elements = [
+        element
+        for element in post.elements
+        if element_key(element) not in previous_keys
+    ]
+    has_dialog_marker = any(
+        marker in (element.resource_id or "").lower()
+        or marker in (element.class_name or "").lower()
+        for element in new_elements
+        for marker in markers
+    )
+    has_dialog_button = any(
+        (element.resource_id or "").lower().rsplit("/", 1)[-1]
+        in ("button1", "button2", "button3")
+        for element in post.elements
+        if element_key(element) not in previous_keys
+    )
+    message = detect_new_message(pre, post)
+    if not has_dialog_marker and not (message and has_dialog_button):
+        return ""
+    candidates = [
+        element
+        for element in post.elements
+        if not element.is_editable
+        and not element.clickable
+        and " ".join((element.label or "").split())
+        and " ".join((element.label or "").split()) not in previous
+    ]
+    if not candidates:
+        return "Диалог"
+    preferred = [
+        element
+        for element in candidates
+        if any(
+            marker
+            in (
+                (element.resource_id or "")
+                + " "
+                + (element.class_name or "")
+            ).lower()
+            for marker in markers + ("title", "message")
+        )
+    ]
+    chosen = preferred[0] if preferred else candidates[0]
+    return " ".join((chosen.label or "").split())
 
 
 def _field_hint(element) -> str:
@@ -265,7 +398,41 @@ def detect_form_change(pre: UiSnapshot | None, post: UiSnapshot | None) -> str:
     if not pre_fields and not post_fields:
         return ""
     if len(pre_fields) != len(post_fields):
-        return "форма изменилась"
+        def identity(field):
+            if field.resource_id:
+                return ("id", field.resource_id)
+            return (
+                "key",
+                field.class_name,
+                field.content_desc,
+                field.hint,
+                field.bounds,
+            )
+
+        pre_ids = {identity(field) for field in pre_fields}
+        post_ids = {identity(field) for field in post_fields}
+        added = [
+            field for field in post_fields if identity(field) not in pre_ids
+        ]
+        removed = [
+            field for field in pre_fields if identity(field) not in post_ids
+        ]
+        parts: list[str] = []
+        if added:
+            names = list(dict.fromkeys(field_name(field) for field in added))
+            if len(names) == 1:
+                parts.append(f"появилось поле «{names[0]}»")
+            else:
+                shown = ", ".join(f"«{name}»" for name in names[:5])
+                parts.append(f"появились поля: {shown}")
+        if removed:
+            names = list(dict.fromkeys(field_name(field) for field in removed))
+            if len(names) == 1:
+                parts.append(f"исчезло поле «{names[0]}»")
+            else:
+                shown = ", ".join(f"«{name}»" for name in names[:5])
+                parts.append(f"исчезли поля: {shown}")
+        return "; ".join(parts) or "состав полей формы изменился"
     # Сопоставляем поля по resource-id, иначе по порядку.
     post_by_id = {
         field.resource_id: field for field in post_fields if field.resource_id
@@ -280,20 +447,28 @@ def detect_form_change(pre: UiSnapshot | None, post: UiSnapshot | None) -> str:
         old_mode = pre_field.field_mode
         new_mode = post_field.field_mode
         if old_mode != new_mode:
-            return f"форма изменилась: режим поля «{old_mode}» → «{new_mode}»"
+            name = field_name(post_field) or field_name(pre_field)
+            return f"у поля «{name}»: режим «{old_mode}» → «{new_mode}»"
         old_hint = _field_hint(pre_field)
         new_hint = _field_hint(post_field)
         if old_hint != new_hint:
             value_typed = bool((post_field.text or "").strip()) and not new_hint
             if value_typed:
                 continue
+            name = field_name(post_field) or field_name(pre_field)
             if new_hint:
-                return f"форма изменилась: подсказка поля «{new_hint}»"
-            return "форма изменилась: подсказка поля убрана"
+                if old_hint:
+                    return (
+                        f"у поля «{name}»: подсказка "
+                        f"«{old_hint}» → «{new_hint}»"
+                    )
+                return f"у поля «{name}»: появилась подсказка «{new_hint}»"
+            return f"у поля «{name}»: подсказка убрана"
         old_input = pre_field.input_mode
         new_input = post_field.input_mode
         if old_input != new_input:
-            return f"форма изменилась: режим поля «{old_input}» → «{new_input}»"
+            name = field_name(post_field) or field_name(pre_field)
+            return f"у поля «{name}»: тип ввода «{old_input}» → «{new_input}»"
     return ""
 
 
@@ -306,6 +481,9 @@ def describe_ui_change(
     """Кратко описать, что изменилось на экране после действия."""
     if post_snapshot is None:
         return ""
+    dialog = detect_new_dialog(pre_snapshot, post_snapshot)
+    if dialog:
+        return f"открылся диалог «{dialog}»"
     if post_context.title and post_context.title != pre_context.title:
         return f"открылся экран «{post_context.title}»"
     if post_context.fragment and post_context.fragment != pre_context.fragment:
@@ -318,6 +496,12 @@ def describe_ui_change(
     message = detect_new_message(pre_snapshot, post_snapshot)
     if message:
         return f"появилось сообщение «{message}»"
+    new_elements = detect_new_elements(pre_snapshot, post_snapshot)
+    if len(new_elements) == 1:
+        return f"появился элемент «{new_elements[0]}»"
+    if new_elements:
+        shown = ", ".join(f"«{label}»" for label in new_elements)
+        return f"появились элементы: {shown}"
     return ""
 
 
