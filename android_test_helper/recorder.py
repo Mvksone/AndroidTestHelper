@@ -502,7 +502,7 @@ class Recorder:
         shutil.rmtree(self._session_dir, ignore_errors=True)
 
     def wait_for_screenshots(self, timeout: float = 30.0) -> None:
-        """Дождаться обработки очереди скриншотов (для экспорта)."""
+        """Дождаться обработки очереди шагов (анализа результатов)."""
         worker = self._worker
         if worker is None or not worker.is_alive():
             return
@@ -539,6 +539,24 @@ class Recorder:
         with self._step_lock:
             self._steps.append(step)
         return step, screenshot_error
+
+    def attach_screenshot(self, step_index: int) -> tuple[Step | None, str | None]:
+        """Снять текущий экран и прикрепить его к шагу по индексу."""
+        if self._closed:
+            raise RuntimeError("Сессия записи уже закрыта.")
+        with self._step_lock:
+            if step_index < 0 or step_index >= len(self._steps):
+                return None, "Шаг не найден."
+            step = self._steps[step_index]
+        try:
+            screenshot_path = self._capture_screenshot("manual")
+        except Exception as exc:
+            self._last_screenshot_error = str(exc)
+            return replace(step), str(exc)
+        self._last_screenshot_error = None
+        with self._step_lock:
+            step.screenshot_path = screenshot_path
+        return replace(step), None
 
     def _append_gesture(self, gesture: Gesture) -> None:
         if gesture.action == "input":
@@ -2454,16 +2472,8 @@ class Recorder:
                     continue
                 with self._step_lock:
                     pre = self._step_pre.pop(id(step), None)
-                try:
-                    path = self._capture_screenshot("step")
-                except Exception as exc:
-                    self._last_screenshot_error = str(exc)
-                else:
-                    with self._step_lock:
-                        step.screenshot_path = path
-                finally:
-                    with self._step_lock:
-                        self._pending_shot_ids.discard(id(step))
+                with self._step_lock:
+                    self._pending_shot_ids.discard(id(step))
                 if pre is not None and not self._closing:
                     self._analyze_step_result(step, pre[0], pre[1], pre[2])
             finally:

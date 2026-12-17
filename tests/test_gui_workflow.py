@@ -268,6 +268,22 @@ class GuiWorkflowTests(unittest.TestCase):
                     self.assertFalse(app._recording)
                     self.assertEqual(str(app.stop_button["state"]), "disabled")
                     self.assertTrue(pump(root, lambda: "остановлена" in app.status_label.cget("text")))
+                    self.assertIsNone(
+                        app._recorder.snapshot_steps()[0].screenshot_path
+                    )
+                    self.assertEqual(
+                        app.screenshot_button.cget("text"),
+                        "Сделать скриншот",
+                    )
+                    app.user_steps_tree.selection_set("0")
+                    app.take_screenshot()
+                    self.assertTrue(
+                        pump(
+                            root,
+                            lambda: app._recorder.snapshot_steps()[0].screenshot_path
+                            is not None,
+                        )
+                    )
 
                     app.export_report()
                     self.assertTrue(

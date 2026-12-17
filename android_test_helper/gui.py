@@ -487,6 +487,13 @@ class AndroidTestHelperApp:
             toolbar, text="+ Добавить шаг", style="Secondary.TButton", command=self.add_step_dialog
         )
         self.add_step_button.pack(side="left", padx=(8, 0))
+        self.screenshot_button = ttk.Button(
+            toolbar,
+            text="Сделать скриншот",
+            style="Secondary.TButton",
+            command=self.take_screenshot,
+        )
+        self.screenshot_button.pack(side="left", padx=(8, 0))
 
         self.steps_notebook = ttk.Notebook(panel)
         self.steps_notebook.grid(row=2, column=0, sticky="nsew", padx=20, pady=(0, 4))
@@ -1363,6 +1370,67 @@ class AndroidTestHelperApp:
         self._update_controls()
         self._update_status()
 
+    def _screenshot_target_index(self, recorder) -> int | None:
+        steps = recorder.snapshot_steps()
+        tree = self._current_steps_tree()
+        selection = tree.selection()
+        if selection:
+            try:
+                index = int(selection[0])
+            except (TypeError, ValueError):
+                index = -1
+            if 0 <= index < len(steps):
+                return index
+        human = tree is self.user_steps_tree
+        for index in range(len(steps) - 1, -1, -1):
+            if not human or is_user_step(steps[index]):
+                return index
+        return None
+
+    def take_screenshot(self) -> None:
+        if self._closed or self._busy:
+            return
+        recorder = self._recorder
+        if recorder is None:
+            self._set_message(
+                "Сначала начните запись — скриншот прикрепляется к шагу.",
+                "warning",
+            )
+            return
+        index = self._screenshot_target_index(recorder)
+        if index is None:
+            self._set_message(
+                "Пока нет подходящего шага для скриншота. Выполните действие или добавьте шаг.",
+                "warning",
+            )
+            return
+
+        def work():
+            return recorder.attach_screenshot(index)
+
+        def done(result) -> None:
+            self._refresh_steps(recorder.snapshot_steps())
+            _, error = result
+            if error:
+                self._set_message(f"Не удалось сделать скриншот: {error}", "error")
+                messagebox.showwarning(
+                    "Скриншот не получен",
+                    f"Не удалось сделать скриншот экрана.\n\n{error}",
+                    parent=self.root,
+                )
+            else:
+                self._set_message("Скриншот прикреплён к шагу.", "success")
+            self._update_controls()
+            self._update_status()
+
+        self._run_bg(
+            work,
+            done,
+            lambda error: self._set_message(
+                f"Не удалось сделать скриншот: {error}", "error"
+            ),
+        )
+
     # ------------------------------------------------------------------ экспорт
     def export_report(self) -> None:
         if self._closed or self._busy:
@@ -1577,6 +1645,9 @@ class AndroidTestHelperApp:
             state="normal" if (self._recording and not self._busy) else "disabled"
         )
         self.add_step_button.configure(
+            state="normal" if (self._recorder is not None and not self._busy) else "disabled"
+        )
+        self.screenshot_button.configure(
             state="normal" if (self._recorder is not None and not self._busy) else "disabled"
         )
         self.export_button.configure(

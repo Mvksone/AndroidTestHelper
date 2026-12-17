@@ -299,7 +299,7 @@ def wait_until(predicate, timeout: float = 3.0) -> bool:
 
 
 class RecorderTests(unittest.TestCase):
-    def test_records_tap_with_screenshot_and_stops_cleanly(self) -> None:
+    def test_records_tap_without_automatic_screenshot_and_stops_cleanly(self) -> None:
         with tempfile.TemporaryDirectory(prefix="ath_rec_") as tmp:
             adb = UiFakeAdb(BUTTON_XML)
             recorder = Recorder(adb, "emulator-5554", DISPLAY, TOUCH, screenshot_delay=0.01, temp_root=tmp)
@@ -315,9 +315,8 @@ class RecorderTests(unittest.TestCase):
                     steps[0].description,
                     "Тап: кнопка «Войти» (resource-id: com.example.app:id/login_button)",
                 )
-                self.assertTrue(steps[0].screenshot_path)
-                self.assertTrue(Path(steps[0].screenshot_path).is_file())
-                self.assertEqual(Path(steps[0].screenshot_path).read_bytes(), PNG)
+                self.assertIsNone(steps[0].screenshot_path)
+                self.assertEqual(adb.screenshot_calls, 0)
                 self.assertTrue(recorder.is_recording)
                 self.assertIsNone(recorder.error)
                 recorder.stop()
@@ -346,6 +345,12 @@ class RecorderTests(unittest.TestCase):
                 self.assertEqual(recorder.step_count(), 3)
                 with self.assertRaises(ValueError):
                     recorder.add_manual_step("   ", True)
+                step, error = recorder.attach_screenshot(0)
+                self.assertIsNone(error)
+                assert step is not None
+                self.assertTrue(step.screenshot_path)
+                self.assertTrue(Path(step.screenshot_path).is_file())
+                self.assertEqual(Path(step.screenshot_path).read_bytes(), PNG)
             finally:
                 recorder.close()
 
@@ -361,6 +366,10 @@ class RecorderTests(unittest.TestCase):
                 self.assertEqual(len(steps), 1)
                 self.assertEqual(steps[0].action, "tap")
                 self.assertIsNone(steps[0].screenshot_path)
+                self.assertIsNone(recorder.last_screenshot_error)
+                step, error = recorder.attach_screenshot(0)
+                self.assertIn("screencap unavailable", error or "")
+                self.assertIsNone(step.screenshot_path if step else None)
                 self.assertIsNotNone(recorder.last_screenshot_error)
                 step, error = recorder.add_manual_step("Ручной шаг", True)
                 self.assertIn("screencap unavailable", error or "")
