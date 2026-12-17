@@ -80,6 +80,7 @@ def parse_helper_event(payload: Mapping[str, Any]) -> UiEvent | None:
         selected=_as_bool(payload.get("selected")),
         scrollable=_as_bool(payload.get("scrollable")),
         window_id=window_id,
+        scroll_container=_clean_text(payload.get("scrollContainer")),
     )
 
 

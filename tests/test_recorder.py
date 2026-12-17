@@ -1777,7 +1777,7 @@ class RecorderTests(unittest.TestCase):
             finally:
                 recorder.close()
 
-    def test_helper_scroll_is_single_user_step_and_drops_clicks(self) -> None:
+    def test_helper_scroll_is_single_step_and_keeps_real_click(self) -> None:
         scroll_event = UiEvent(
             event_type=TYPE_VIEW_SCROLLED,
             package="com.example.app",
@@ -1786,6 +1786,7 @@ class RecorderTests(unittest.TestCase):
             resource_id="com.example.app:id/list",
             bounds=(0, 200, 500, 1200),
             scrollable=True,
+            scroll_container="com.example.app:id/list",
         )
         click_event = UiEvent(
             event_type=TYPE_VIEW_CLICKED,
@@ -1794,6 +1795,7 @@ class RecorderTests(unittest.TestCase):
             content_desc="Контроль",
             bounds=(10, 300, 240, 400),
             clickable=True,
+            scroll_container="com.example.app:id/list",
         )
         with tempfile.TemporaryDirectory(prefix="ath_rec_") as tmp:
             adb = HelperUiFakeAdb(BUTTON_XML, lines=[])
@@ -1810,17 +1812,60 @@ class RecorderTests(unittest.TestCase):
                 recorder.start()
                 adb.helper.on_event(click_event)
                 adb.helper.on_event(scroll_event)
+                time.sleep(1.0)
                 adb.helper.on_event(scroll_event)
                 adb.helper.on_event(click_event)
-                self.assertTrue(wait_until(lambda: recorder.step_count() >= 1))
-                time.sleep(0.4)
+                self.assertTrue(wait_until(lambda: recorder.step_count() >= 2))
                 steps = recorder.snapshot_steps()
-                self.assertEqual(len(steps), 1)
+                self.assertEqual(len(steps), 2)
                 self.assertEqual(steps[0].action, "swipe")
                 self.assertEqual(
                     humanize_step(steps[0]),
                     "Прокрутил список элементов",
                 )
+                self.assertEqual(steps[1].action, "tap")
+                self.assertEqual(humanize_step(steps[1]), "Нажал на «Контроль»")
+            finally:
+                recorder.close()
+
+    def test_screen_scroll_does_not_cancel_click_that_opened_it(self) -> None:
+        click_event = UiEvent(
+            event_type=TYPE_VIEW_CLICKED,
+            package="com.example.app",
+            class_name="android.view.ViewGroup",
+            content_desc="Открыть список",
+            bounds=(10, 300, 240, 400),
+            clickable=True,
+            scroll_container="com.example.app:id/old_list",
+        )
+        scroll_event = UiEvent(
+            event_type=TYPE_VIEW_SCROLLED,
+            package="com.example.app",
+            class_name="androidx.recyclerview.widget.RecyclerView",
+            resource_id="com.example.app:id/new_list",
+            bounds=(0, 200, 500, 1200),
+            scrollable=True,
+            scroll_container="com.example.app:id/new_list",
+        )
+        with tempfile.TemporaryDirectory(prefix="ath_rec_") as tmp:
+            adb = HelperUiFakeAdb(BUTTON_XML, lines=[])
+            recorder = Recorder(
+                adb,
+                "emulator-5554",
+                DISPLAY,
+                TOUCH,
+                screenshot_delay=0.01,
+                temp_root=tmp,
+                package="com.example.app",
+            )
+            try:
+                recorder.start()
+                adb.helper.on_event(click_event)
+                adb.helper.on_event(scroll_event)
+                self.assertTrue(wait_until(lambda: recorder.step_count() >= 2))
+                actions = [step.action for step in recorder.snapshot_steps()]
+                self.assertIn("tap", actions)
+                self.assertIn("swipe", actions)
             finally:
                 recorder.close()
 

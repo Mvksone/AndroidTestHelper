@@ -213,13 +213,23 @@ class Recorder:
         self._events_stop = threading.Event()
         self._pending_touch_steps: deque[tuple[Step, float]] = deque(maxlen=50)
         self._pending_click_events: deque[
-            tuple[str, UiElement, float, float, bool, UiSnapshot | None, ScreenContext]
+            tuple[
+                str,
+                UiElement,
+                float,
+                float,
+                bool,
+                UiSnapshot | None,
+                ScreenContext,
+                str,
+            ]
         ] = deque(maxlen=50)
         self._helper_click_steps: deque[tuple[Step, str, float]] = deque(maxlen=50)
         self._helper_scroll_steps: deque[tuple[Step, float]] = deque(maxlen=20)
         self._last_scroll_time = 0.0
         self._last_scroll_step: Step | None = None
         self._last_scroll_step_time = 0.0
+        self._last_scroll_container = ""
         self._events_field: UiElement | None = None
         self._events_field_key = ""
         self._events_field_seq = 0
@@ -373,6 +383,7 @@ class Recorder:
         self._last_scroll_time = 0.0
         self._last_scroll_step = None
         self._last_scroll_step_time = 0.0
+        self._last_scroll_container = ""
         self._events_field = None
         self._events_field_key = ""
         self._events_field_seq = 0
@@ -1217,14 +1228,6 @@ class Recorder:
     def _handle_click_event(
         self, event: UiEvent, now: float, from_helper: bool = False
     ) -> None:
-        if (
-            now - self._last_scroll_time <= 0.45
-            or (
-                self._last_scroll_step is not None
-                and now - self._last_scroll_step_time <= 0.45
-            )
-        ):
-            return
         action = "long_press" if event.event_type == TYPE_VIEW_LONG_CLICKED else "tap"
         element = event.to_element()
         if not element.label and not element.class_name:
@@ -1272,6 +1275,7 @@ class Recorder:
                         from_helper,
                         snapshot,
                         context,
+                        event.scroll_container,
                     )
                 )
         if matched is not None:
@@ -1304,7 +1308,16 @@ class Recorder:
         if self._stop_event.is_set():
             return
         pending: list[
-            tuple[str, UiElement, float, float, bool, UiSnapshot | None, ScreenContext]
+            tuple[
+                str,
+                UiElement,
+                float,
+                float,
+                bool,
+                UiSnapshot | None,
+                ScreenContext,
+                str,
+            ]
         ] = []
         with self._step_lock:
             while (
@@ -1313,10 +1326,17 @@ class Recorder:
                 >= self._pending_click_events[0][3]
             ):
                 entry = self._pending_click_events.popleft()
-                if entry[4] and now - self._last_scroll_time <= 0.45:
-                    continue
                 pending.append(entry)
-        for action, element, moment, delay, from_helper, snapshot, context in pending:
+        for (
+            action,
+            element,
+            moment,
+            delay,
+            from_helper,
+            snapshot,
+            context,
+            scroll_container,
+        ) in pending:
             if action == "long_press":
                 description = f"Долгое нажатие: {describe_element(element)}"
             else:
@@ -1372,21 +1392,33 @@ class Recorder:
     def _handle_scroll_event(self, event: UiEvent, now: float) -> None:
         self._last_scroll_time = now
         element = event.to_element()
+        scroll_key = event.scroll_container or element.resource_id or ""
         with self._step_lock:
-            kept = [
-                entry
-                for entry in self._pending_click_events
-                if not (entry[4] and now - entry[2] <= 1.0)
-            ]
+            kept = []
+            for entry in self._pending_click_events:
+                if entry[4] and now - entry[2] <= 1.0:
+                    entry_key = entry[7]
+                    if not scroll_key or not entry_key or entry_key == scroll_key:
+                        continue
+                kept.append(entry)
             self._pending_click_events.clear()
             self._pending_click_events.extend(kept)
+            last = self._steps[-1] if self._steps else None
             if (
                 self._last_scroll_step is not None
-                and now - self._last_scroll_step_time <= 0.9
+                and last is self._last_scroll_step
+                and (
+                    not scroll_key
+                    or not self._last_scroll_container
+                    or scroll_key == self._last_scroll_container
+                )
             ):
                 self._last_scroll_step_time = now
+                if scroll_key:
+                    self._last_scroll_container = scroll_key
                 return
             self._last_scroll_step_time = now
+            self._last_scroll_container = scroll_key
         snapshot, _ = self._latest_snapshot()
         context = self._tracker.context()
         target = element if element.label or element.class_name else None

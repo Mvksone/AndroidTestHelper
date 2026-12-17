@@ -43,7 +43,11 @@ adb shell settings put secure accessibility_enabled 1
 - События: `{"type":"event","event":"TYPE_VIEW_CLICKED","eventTime":...,
   "package":...,"class":...,"text":...,"contentDescription":...,
   "resourceId":...,"bounds":[l,t,r,b],"windowId":...,
-  "clickable":...,"editable":...,"focused":...,"password":...}`.
+  "clickable":...,"editable":...,"focused":...,"password":...,
+  "scrollContainer":"..."}`.
+  `scrollContainer` — id ближайшего прокручиваемого предка элемента (или
+  `class|bounds`, если id нет); он нужен, чтобы отличить прокрутку списка от
+  настоящего клика по его элементу.
 - Запрос иерархии: клиент отправляет `{"type":"dump","id":N}`; помощник
   отвечает `{"type":"snapshot","id":N,"xml":"<hierarchy ...>..."}`.
 

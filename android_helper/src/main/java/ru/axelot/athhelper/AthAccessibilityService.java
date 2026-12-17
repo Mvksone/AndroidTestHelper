@@ -340,6 +340,7 @@ public class AthAccessibilityService extends AccessibilityService {
         object.put("checked", false);
         object.put("selected", false);
         object.put("scrollable", false);
+        object.put("scrollContainer", "");
 
         AccessibilityNodeInfo source = null;
         try {
@@ -376,6 +377,7 @@ public class AthAccessibilityService extends AccessibilityService {
                 object.put("checked", source.isChecked());
                 object.put("selected", source.isSelected());
                 object.put("scrollable", source.isScrollable());
+                object.put("scrollContainer", scrollContainerKey(source));
             }
         } finally {
             if (source != null && Build.VERSION.SDK_INT < 33) {
@@ -383,6 +385,42 @@ public class AthAccessibilityService extends AccessibilityService {
             }
         }
         return object;
+    }
+
+    private static String scrollContainerKey(AccessibilityNodeInfo source) {
+        AccessibilityNodeInfo current = source;
+        try {
+            while (current != null) {
+                String className = textOf(current.getClassName()).toLowerCase();
+                boolean scrollableClass =
+                        className.contains("recyclerview")
+                                || className.contains("scrollview")
+                                || className.contains("listview")
+                                || className.contains("viewpager");
+                if (current.isScrollable() || scrollableClass) {
+                    String resourceId = current.getViewIdResourceName();
+                    if (resourceId != null && !resourceId.isEmpty()) {
+                        return resourceId;
+                    }
+                    Rect rect = new Rect();
+                    current.getBoundsInScreen(rect);
+                    return textOf(current.getClassName())
+                            + "|" + rect.left + "," + rect.top + ","
+                            + rect.right + "," + rect.bottom;
+                }
+                AccessibilityNodeInfo parent = current.getParent();
+                if (current != source && Build.VERSION.SDK_INT < 33) {
+                    current.recycle();
+                }
+                current = parent;
+            }
+        } catch (Exception ignored) {
+        } finally {
+            if (current != null && current != source && Build.VERSION.SDK_INT < 33) {
+                current.recycle();
+            }
+        }
+        return "";
     }
 
     private static String joinText(List<CharSequence> values) {

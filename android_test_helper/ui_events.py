@@ -71,6 +71,7 @@ class UiEvent:
     selected: bool = False
     scrollable: bool = False
     window_id: int = 0
+    scroll_container: str = ""
 
     @property
     def short_class(self) -> str:
