@@ -623,6 +623,18 @@ class Recorder:
                 activity=context.activity,
                 fragment=context.fragment,
             )
+        if gesture.action in ("swipe", "multi"):
+            scroll_key = self._scroll_container_of(element)
+            with self._step_lock:
+                open_step = self._open_scroll_step_locked()
+                if open_step is not None and self._scroll_step_matches(
+                    open_step, scroll_key, element
+                ):
+                    self._last_scroll_step = open_step
+                    self._last_scroll_step_time = time.monotonic()
+                    if scroll_key:
+                        self._last_scroll_container = scroll_key
+                    return
         action_time = time.monotonic()
         with self._step_lock:
             self._steps.append(step)
@@ -630,6 +642,10 @@ class Recorder:
             self._step_pre[id(step)] = (snapshot, context, action_time)
             if self._semantic_events_active() and gesture.action in ("tap", "long_press"):
                 self._pending_touch_steps.append((step, action_time))
+            if gesture.action in ("swipe", "multi"):
+                self._last_scroll_step = step
+                self._last_scroll_step_time = action_time
+                self._last_scroll_container = self._scroll_container_of(element)
         self._queue.put((step, self._screenshot_delay))
         self._apply_pending_event_result(step)
         if self._semantic_events_active() and gesture.action in ("tap", "long_press"):
@@ -1389,10 +1405,56 @@ class Recorder:
                 return True
         return False
 
+    @staticmethod
+    def _scroll_container_of(element: UiElement | None) -> str:
+        if element is None:
+            return ""
+        class_name = (element.class_name or "").lower()
+        if not element.scrollable and not any(
+            marker in class_name
+            for marker in ("recyclerview", "scrollview", "listview", "viewpager")
+        ):
+            return ""
+        if element.resource_id:
+            return element.resource_id
+        return (
+            f"{element.class_name}|{element.left},{element.top},"
+            f"{element.right},{element.bottom}"
+        )
+
+    def _open_scroll_step_locked(self) -> Step | None:
+        for step in reversed(self._steps):
+            if step.action in ("ui_change", "form_change"):
+                continue
+            if step.action in ("swipe", "multi"):
+                return step
+            return None
+        return None
+
+    def _scroll_step_matches(
+        self,
+        step: Step,
+        scroll_key: str,
+        target: UiElement | None,
+    ) -> bool:
+        if step.action not in ("swipe", "multi"):
+            return False
+        if target is not None and step.element is not None:
+            if element_key(step.element) == element_key(target):
+                return True
+        if step is self._last_scroll_step:
+            if not scroll_key or not self._last_scroll_container:
+                return True
+            if scroll_key == self._last_scroll_container:
+                return True
+        step_container = self._scroll_container_of(step.element)
+        return bool(step_container) and step_container == scroll_key
+
     def _handle_scroll_event(self, event: UiEvent, now: float) -> None:
         self._last_scroll_time = now
         element = event.to_element()
         scroll_key = event.scroll_container or element.resource_id or ""
+        target = element if element.label or element.class_name else None
         with self._step_lock:
             kept = []
             for entry in self._pending_click_events:
@@ -1403,25 +1465,19 @@ class Recorder:
                 kept.append(entry)
             self._pending_click_events.clear()
             self._pending_click_events.extend(kept)
-            last = self._steps[-1] if self._steps else None
-            if (
-                self._last_scroll_step is not None
-                and last is self._last_scroll_step
-                and (
-                    not scroll_key
-                    or not self._last_scroll_container
-                    or scroll_key == self._last_scroll_container
-                )
+            open_step = self._open_scroll_step_locked()
+            if open_step is not None and self._scroll_step_matches(
+                open_step, scroll_key, target
             ):
+                self._last_scroll_step = open_step
                 self._last_scroll_step_time = now
                 if scroll_key:
                     self._last_scroll_container = scroll_key
                 return
             self._last_scroll_step_time = now
-            self._last_scroll_container = scroll_key
+            self._last_scroll_container = scroll_key or self._scroll_container_of(target)
         snapshot, _ = self._latest_snapshot()
         context = self._tracker.context()
-        target = element if element.label or element.class_name else None
         description = (
             f"Свайп: {describe_element(target)}"
             if target is not None

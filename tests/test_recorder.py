@@ -1869,6 +1869,48 @@ class RecorderTests(unittest.TestCase):
             finally:
                 recorder.close()
 
+    def test_scroll_steps_merge_across_non_action_steps(self) -> None:
+        scroll_event = UiEvent(
+            event_type=TYPE_VIEW_SCROLLED,
+            package="com.example.app",
+            class_name="androidx.recyclerview.widget.RecyclerView",
+            resource_id="com.example.app:id/list",
+            bounds=(0, 200, 500, 1200),
+            scrollable=True,
+            scroll_container="com.example.app:id/list",
+        )
+        with tempfile.TemporaryDirectory(prefix="ath_rec_") as tmp:
+            adb = HelperUiFakeAdb(BUTTON_XML, lines=[])
+            recorder = Recorder(
+                adb,
+                "emulator-5554",
+                DISPLAY,
+                TOUCH,
+                screenshot_delay=0.01,
+                temp_root=tmp,
+                package="com.example.app",
+            )
+            try:
+                recorder.start()
+                adb.helper.on_event(scroll_event)
+                self.assertTrue(wait_until(lambda: recorder.step_count() == 1))
+                with recorder._step_lock:
+                    recorder._steps.append(
+                        Step(
+                            action="ui_change",
+                            description="Открылся экран «Список»",
+                        )
+                    )
+                adb.helper.on_event(scroll_event)
+                time.sleep(0.2)
+                steps = recorder.snapshot_steps()
+                self.assertEqual(
+                    [step.action for step in steps],
+                    ["swipe", "ui_change"],
+                )
+            finally:
+                recorder.close()
+
     def test_events_mode_records_dialog_result(self) -> None:
         dialog_event = (
             "12-15 13:52:25.500 EventType: TYPE_WINDOW_STATE_CHANGED; "
