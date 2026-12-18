@@ -17,6 +17,7 @@ from android_test_helper.screen_context import (
     format_context,
     fragment_short,
     parse_activity_from_dumpsys,
+    parse_key_event,
     parse_logcat_line,
     parse_touch_motion,
     step_group_label,
@@ -326,14 +327,29 @@ class ChangeDetectionTests(unittest.TestCase):
             "12-18 13:50:49.475  6918  6918 I LoadTaskActivity: "
             "Событие касания экрана MotionEvent { action=ACTION_MOVE, "
             "actionButton=0, id[0]=0, x[0]=245.25, y[0]=321.16, "
-            "toolType[0]=TOOL_TYPE_FINGER, pointerCount=1 }"
+            "toolType[0]=TOOL_TYPE_FINGER, pointerCount=1, eventTime=625244 }"
         )
         self.assertIsNotNone(touch)
         assert touch is not None
         self.assertEqual(touch.action, "ACTION_MOVE")
         self.assertAlmostEqual(touch.x, 245.25)
         self.assertAlmostEqual(touch.y, 321.16)
+        self.assertEqual(touch.event_time, 625244)
         self.assertIsNone(parse_touch_motion("обычная строка лога"))
+
+    def test_key_event_is_parsed_from_logcat(self) -> None:
+        key = parse_key_event(
+            "12-18 14:20:15.062  6918  6918 I LoadTaskActivity: "
+            "Событие физической кнопки KeyEvent { action=ACTION_DOWN, "
+            "keyCode=KEYCODE_BACK, scanCode=158, metaState=0, flags=0x8, "
+            "repeatCount=0, eventTime=2390837, downTime=2390837, "
+            "deviceId=0, source=0x101 }"
+        )
+        self.assertIsNotNone(key)
+        assert key is not None
+        self.assertEqual(key.action, "ACTION_DOWN")
+        self.assertEqual(key.key_code, "KEYCODE_BACK")
+        self.assertEqual(key.event_time, 2390837)
 
 
 if __name__ == "__main__":

@@ -27,6 +27,11 @@ _TOUCH_EVENT_RE = re.compile(
     r"MotionEvent\s*\{\s*action=(ACTION_[A-Z_]+).*?"
     r"\bx\[0\]=(-?\d+(?:\.\d+)?),\s*y\[0\]=(-?\d+(?:\.\d+)?)"
 )
+_EVENT_TIME_RE = re.compile(r"\beventTime=(\d+)")
+_KEY_EVENT_RE = re.compile(
+    r"KeyEvent\s*\{\s*action=(ACTION_[A-Z_]+).*?"
+    r"\bkeyCode=(KEYCODE_[A-Z0-9_]+).*?\beventTime=(\d+)"
+)
 
 _NOISY_TAG_PARTS = (
     "opengl",
@@ -81,6 +86,16 @@ class TouchMotion:
     action: str
     x: float
     y: float
+    event_time: int = 0
+
+
+@dataclass
+class KeyLogEvent:
+    """Событие KeyEvent из logcat."""
+
+    action: str
+    key_code: str
+    event_time: int = 0
 
 
 def parse_touch_motion(line: str) -> TouchMotion | None:
@@ -93,7 +108,28 @@ def parse_touch_motion(line: str) -> TouchMotion | None:
         y = float(match.group(3))
     except ValueError:
         return None
-    return TouchMotion(action=match.group(1), x=x, y=y)
+    time_match = _EVENT_TIME_RE.search(line or "")
+    try:
+        event_time = int(time_match.group(1)) if time_match else 0
+    except ValueError:
+        event_time = 0
+    return TouchMotion(action=match.group(1), x=x, y=y, event_time=event_time)
+
+
+def parse_key_event(line: str) -> KeyLogEvent | None:
+    """Выделить KeyEvent (action, keyCode, eventTime) из строки logcat."""
+    match = _KEY_EVENT_RE.search(line or "")
+    if match is None:
+        return None
+    try:
+        event_time = int(match.group(3))
+    except ValueError:
+        event_time = 0
+    return KeyLogEvent(
+        action=match.group(1),
+        key_code=match.group(2),
+        event_time=event_time,
+    )
 
 
 def activity_short(activity: str) -> str:

@@ -18,13 +18,23 @@
 ## Сборка
 
 ```powershell
-cd C:\AIWork\AndroidTestHelper\android_helper
+cd android_helper
 .\gradlew.bat assembleDebug
 ```
 
 APK: `build/outputs/apk/debug/AthAccessibilityHelper-debug.apk`.
 
+Готовый APK для установки из AndroidTestHelper хранится в
+`prebuilt/AthAccessibilityHelper-1.0.apk`. После пересборки скопируйте новый
+APK туда, обновите `versionCode`/`versionName` в `build.gradle` и пересчитайте
+`prebuilt/SHA256SUMS.txt`.
+
 ## Установка и включение
+
+В AndroidTestHelper выберите устройство и нажмите **«Установить и подключить
+помощника»** — APK из `prebuilt/` будет установлен, а служба включена.
+
+Вручную:
 
 ```powershell
 adb install -r build\outputs\apk\debug\AthAccessibilityHelper-debug.apk

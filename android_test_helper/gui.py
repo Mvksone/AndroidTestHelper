@@ -13,6 +13,7 @@ import tkinter as tk
 
 from .adb_client import AdbClient
 from .config import AppConfig, find_adb, load_config, resolve_adb, save_config
+from .helper_client import find_helper_apk
 from .metadata import compose_report_meta, get_git_info
 from .models import AndroidInfo, AppInfo, GitInfo, Step
 from .recorder import Recorder
@@ -67,6 +68,9 @@ class AndroidTestHelperApp:
         self._recording = False
         self._recorder: Recorder | None = None
         self.client: AdbClient | None = None
+        self._helper_monitor = None
+        self._helper_monitor_connected = False
+        self._helper_monitor_seq = 0
 
         self._devices = []
         self._device_by_label: dict[str, object] = {}
@@ -379,9 +383,35 @@ class AndroidTestHelperApp:
         self.project_entry.bind("<Return>", self._on_project_event)
         self.project_entry.bind("<FocusOut>", self._on_project_event)
 
+        label("Помощник", 4)
+        helper_row = tk.Frame(body, bg=CARD)
+        helper_row.grid(row=4, column=1, sticky="ew", pady=3)
+        helper_row.grid_columnconfigure(0, weight=1)
+        self.helper_status_label = tk.Label(
+            helper_row,
+            text="— Недоступен",
+            bg=CARD,
+            fg=MUTED,
+            font=(FONT, 9, "bold"),
+            anchor="w",
+        )
+        self.helper_status_label.grid(row=0, column=0, sticky="w")
+        self.helper_install_button = ttk.Button(
+            body,
+            text="Установить и подключить помощника",
+            style="Secondary.TButton",
+            command=self.install_helper,
+        )
+        self.helper_install_button.grid(
+            row=5, column=0, columnspan=2, sticky="ew", pady=(5, 0)
+        )
+
         hint = tk.Label(
             body,
-            text="↻ — обновить данные с устройства, «…» — выбрать файл или папку.",
+            text=(
+                "↻ — обновить данные с устройства, «…» — выбрать файл или папку.\n"
+                "AccessibilityHelper подключается автоматически."
+            ),
             bg=CARD,
             fg=MUTED,
             font=(FONT, 8),
@@ -389,7 +419,7 @@ class AndroidTestHelperApp:
             justify="left",
             wraplength=330,
         )
-        hint.grid(row=4, column=0, columnspan=2, sticky="w", pady=(3, 0))
+        hint.grid(row=6, column=0, columnspan=2, sticky="w", pady=(3, 0))
 
         self._settings_widgets = [
             self.adb_entry,
@@ -689,6 +719,7 @@ class AndroidTestHelperApp:
     def refresh_connection(self) -> None:
         if self._closed or self._recording or self._busy:
             return
+        self._stop_helper_monitor()
         raw = self.adb_var.get().strip()
         resolved = resolve_adb(raw) if raw else None
         if resolved is None and not raw:
@@ -717,6 +748,7 @@ class AndroidTestHelperApp:
         )
 
     def _clear_devices(self) -> None:
+        self._stop_helper_monitor()
         self._devices = []
         self._device_by_label = {}
         self._selected_serial = ""
@@ -729,6 +761,7 @@ class AndroidTestHelperApp:
         self._android_info = None
         self._app_info = None
         self._update_header_preview()
+        self._update_controls()
 
     def _on_devices_loaded(self, seq: int, client: AdbClient, devices) -> None:
         if self._closed or seq != self._connection_seq or self._recording or self._busy:
@@ -777,6 +810,8 @@ class AndroidTestHelperApp:
             return
         device = self._device_by_label.get(self.device_var.get())
         if device is None:
+            self._stop_helper_monitor()
+            self._update_controls()
             return
         self._selected_serial = device.serial
         self.config.device_serial = device.serial
@@ -787,6 +822,7 @@ class AndroidTestHelperApp:
         self._app_info = None
         self._update_header_preview()
         if not device.is_online:
+            self._stop_helper_monitor()
             self.package_combo.configure(values=[])
             self._packages = []
             self._set_message(
@@ -794,6 +830,8 @@ class AndroidTestHelperApp:
             )
             self._update_controls()
             return
+        self._start_helper_monitor()
+        self._update_controls()
         if self.client is None:
             return
         client = self.client
@@ -1039,6 +1077,7 @@ class AndroidTestHelperApp:
 
         self._busy = True
         self._busy_text = "… Подготовка к записи"
+        self._stop_helper_monitor()
         self._set_message("Получаю версию Android, версию приложения, ветку и коммит…", "info")
         self._update_controls()
         self._update_status()
@@ -1106,6 +1145,7 @@ class AndroidTestHelperApp:
             return
         self._busy = False
         self._busy_text = ""
+        self._start_helper_monitor()
         self._set_message(f"Не удалось начать запись: {exc}", "error")
         self._update_controls()
         self._update_status()
@@ -1120,6 +1160,7 @@ class AndroidTestHelperApp:
             recorder.stop()
         except Exception:
             pass
+        self._start_helper_monitor()
         self._refresh_steps(recorder.snapshot_steps())
         self._set_message(
             "Запись остановлена. Нажмите «Экспортировать баг-репорт», чтобы сохранить шаги.", "info"
@@ -1139,6 +1180,7 @@ class AndroidTestHelperApp:
                     recorder.stop()
                 except Exception:
                     pass
+                self._start_helper_monitor()
                 self._refresh_steps(recorder.snapshot_steps())
                 self._set_message(f"Запись прервана: {error}", "error")
                 self._update_controls()
@@ -1626,6 +1668,167 @@ class AndroidTestHelperApp:
         except Exception as exc:
             self._set_message(f"Не удалось открыть скриншот: {exc}", "error")
 
+    # ------------------------------------------------------------------ AccessibilityHelper
+    def install_helper(self) -> None:
+        """Установить APK-помощник и включить его AccessibilityService."""
+        if self._closed or self._busy or self._recording:
+            return
+        device = self._device_by_label.get(self.device_var.get())
+        if device is not None and not device.is_online:
+            self._set_message(
+                f"Устройство {device.serial} недоступно. Запустите эмулятор и обновите список.",
+                "error",
+            )
+            return
+        client = self.client
+        serial = self._selected_serial
+        if client is None or not serial:
+            self._set_message(
+                "Сначала выберите устройство, затем установите помощника.",
+                "error",
+            )
+            return
+        installer = getattr(client, "install_apk", None)
+        enabler = getattr(client, "enable_helper_service", None)
+        if not callable(installer) or not callable(enabler):
+            self._set_message("Текущий клиент adb не поддерживает установку помощника.", "error")
+            return
+        apk = find_helper_apk()
+        if apk is None:
+            self._set_message(
+                "APK помощника не найден. Положите AthAccessibilityHelper-*.apk "
+                "в android_helper\\prebuilt.",
+                "error",
+            )
+            return
+
+        self._busy = True
+        self._busy_text = "… Установка помощника"
+        self._stop_helper_monitor()
+        self._set_message(f"Устанавливаю помощника из {apk.name}…", "info")
+        self._update_controls()
+        self._update_status()
+
+        def work():
+            installer(serial, str(apk))
+            enabler(serial)
+
+        self._run_bg(
+            work,
+            lambda _result, name=apk.name: self._on_helper_installed(name),
+            self._on_helper_install_failed,
+        )
+
+    def _on_helper_installed(self, apk_name: str) -> None:
+        if self._closed:
+            return
+        self._busy = False
+        self._busy_text = ""
+        self._start_helper_monitor()
+        self._set_message(
+            f"Помощник {apk_name} установлен и включён. "
+            "Подключение отображается в индикаторе.",
+            "success",
+        )
+        self._update_controls()
+        self._update_status()
+
+    def _on_helper_install_failed(self, exc: Exception) -> None:
+        if self._closed:
+            return
+        self._busy = False
+        self._busy_text = ""
+        self._start_helper_monitor()
+        self._set_message(f"Не удалось установить помощника: {exc}", "error")
+        self._update_controls()
+        self._update_status()
+        messagebox.showerror(
+            "Не удалось установить помощника",
+            str(exc),
+            parent=self.root,
+        )
+
+    def _start_helper_monitor(self) -> None:
+        """Подключиться к APK-помощнику в фоне, пока запись не идёт."""
+        self._stop_helper_monitor()
+        self._update_helper_indicator()
+        if self._closed or self._recording or self._busy:
+            return
+        client = self.client
+        serial = self._selected_serial
+        factory = getattr(client, "create_helper_client", None) if client is not None else None
+        if not serial or not callable(factory):
+            return
+        try:
+            helper = factory(serial)
+        except Exception:
+            helper = None
+        if helper is None:
+            return
+        self._helper_monitor = helper
+        self._helper_monitor_connected = False
+        self._helper_monitor_seq += 1
+        seq = self._helper_monitor_seq
+
+        def on_state(connected: bool) -> None:
+            self._call_in_ui(
+                lambda: self._on_helper_monitor_state(seq, helper, bool(connected))
+            )
+
+        try:
+            helper.start(lambda event: None, on_state)
+        except Exception:
+            self._helper_monitor = None
+            self._helper_monitor_seq += 1
+        self._update_helper_indicator()
+
+    def _stop_helper_monitor(self) -> None:
+        helper = self._helper_monitor
+        self._helper_monitor = None
+        self._helper_monitor_connected = False
+        self._helper_monitor_seq += 1
+        if helper is not None:
+            try:
+                helper.stop()
+            except Exception:
+                pass
+
+    def _on_helper_monitor_state(self, seq: int, helper, connected: bool) -> None:
+        if (
+            self._closed
+            or seq != self._helper_monitor_seq
+            or helper is not self._helper_monitor
+        ):
+            return
+        self._helper_monitor_connected = connected
+        self._update_helper_indicator()
+
+    def _update_helper_indicator(self) -> None:
+        label = getattr(self, "helper_status_label", None)
+        if label is None:
+            return
+        if self._recording and self._recorder is not None:
+            recorder = self._recorder
+            if getattr(recorder, "helper_connected", False):
+                text, color = "● Подключён", SUCCESS
+            elif not getattr(recorder, "helper_supported", True):
+                text, color = "— Недоступен", MUTED
+            elif not getattr(recorder, "helper_available", True):
+                text, color = "○ Служба выключена", WARN
+            else:
+                text, color = "○ Не подключён", MUTED
+        elif self._helper_monitor is not None:
+            if self._helper_monitor_connected:
+                text, color = "● Подключён", SUCCESS
+            else:
+                text, color = "○ Не подключён", MUTED
+        else:
+            text, color = "— Недоступен", MUTED
+        try:
+            label.configure(text=text, fg=color)
+        except tk.TclError:
+            pass
+
     # ------------------------------------------------------------------ статус и управление
     def _set_message(self, text: str, kind: str = "info") -> None:
         colors = {"info": MUTED, "success": SUCCESS, "warning": WARN, "error": DANGER}
@@ -1660,6 +1863,19 @@ class AndroidTestHelperApp:
                 else "disabled"
             )
         )
+        device = self._device_by_label.get(self.device_var.get())
+        can_install_helper = (
+            settings_enabled
+            and device is not None
+            and device.is_online
+            and self.client is not None
+            and bool(self._selected_serial)
+            and callable(getattr(self.client, "install_apk", None))
+            and callable(getattr(self.client, "enable_helper_service", None))
+        )
+        self.helper_install_button.configure(
+            state="normal" if can_install_helper else "disabled"
+        )
 
     def _update_status(self) -> None:
         if not hasattr(self, "status_label"):
@@ -1682,6 +1898,7 @@ class AndroidTestHelperApp:
             text = "○ Ожидание записи"
             color = MUTED
         self.status_label.configure(text=text, fg=color)
+        self._update_helper_indicator()
 
     def _on_panel_configure(self, event=None) -> None:
         if event is not None:
@@ -1829,6 +2046,7 @@ class AndroidTestHelperApp:
                     pass
         self._poll_after_id = None
         self._startup_after_id = None
+        self._stop_helper_monitor()
         if self._recorder is not None:
             try:
                 self._recorder.close()

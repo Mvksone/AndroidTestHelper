@@ -5,6 +5,7 @@ from __future__ import annotations
 import unittest
 
 from android_test_helper.adb_client import AdbClient, AdbError
+from android_test_helper.helper_client import HELPER_SERVICE
 from android_test_helper.adb_parsing import (
     parse_devices,
     parse_getevent_capabilities,
@@ -232,6 +233,75 @@ class AdbClientTests(unittest.TestCase):
                 ("shell", "uiautomator", "dump", "/sdcard/ath_ui_dump.xml"),
                 ("shell", "cat", "/sdcard/ath_ui_dump.xml"),
             ],
+        )
+
+    def test_install_apk_runs_adb_install(self) -> None:
+        apk = r"C:\tmp\AthAccessibilityHelper-1.0.apk"
+        client = FakeAdbClient({("install", "-r", apk): "Performing Streamed Install\nSuccess\n"})
+        self.assertIn("Success", client.install_apk("emulator-5554", apk))
+        self.assertEqual(client.calls, [(("install", "-r", apk), "emulator-5554")])
+
+    def test_enable_helper_service_adds_service_and_enables_accessibility(self) -> None:
+        client = FakeAdbClient(
+            {
+                (
+                    "shell",
+                    "settings",
+                    "get",
+                    "secure",
+                    "enabled_accessibility_services",
+                ): "null\n",
+            }
+        )
+        client.enable_helper_service("emulator-5554")
+        self.assertEqual(
+            [call[0] for call in client.calls],
+            [
+                (
+                    "shell",
+                    "settings",
+                    "get",
+                    "secure",
+                    "enabled_accessibility_services",
+                ),
+                (
+                    "shell",
+                    "settings",
+                    "put",
+                    "secure",
+                    "enabled_accessibility_services",
+                    HELPER_SERVICE,
+                ),
+                ("shell", "settings", "put", "secure", "accessibility_enabled", "1"),
+            ],
+        )
+        self.assertTrue(all(call[1] == "emulator-5554" for call in client.calls))
+
+    def test_enable_helper_service_keeps_other_services(self) -> None:
+        other = "com.example.other/com.example.other.Accessibility"
+        client = FakeAdbClient(
+            {
+                (
+                    "shell",
+                    "settings",
+                    "get",
+                    "secure",
+                    "enabled_accessibility_services",
+                ): f"{other}:{HELPER_SERVICE}\n",
+            }
+        )
+        client.enable_helper_service("emulator-5554")
+        put_calls = [
+            call for call in client.calls if call[0][:4] == (
+                "shell",
+                "settings",
+                "put",
+                "secure",
+            )
+        ]
+        self.assertEqual(
+            put_calls[0][0][-1],
+            f"{other}:{HELPER_SERVICE}",
         )
 
     def test_start_logcat_command(self) -> None:

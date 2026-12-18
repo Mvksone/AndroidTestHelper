@@ -6,6 +6,7 @@ import unittest
 
 from android_test_helper.event_parser import (
     GetEventParser,
+    key_label_for_code,
     parse_getevent_line,
 )
 from android_test_helper.models import DisplayInfo, TouchConfig
@@ -314,6 +315,13 @@ class GestureTests(unittest.TestCase):
     def test_incomplete_touch_is_not_reported(self) -> None:
         gestures = self.feed_all(self.touch_down(1.0))
         self.assertEqual(gestures, [])
+
+    def test_keycode_labels_match_getevent_labels(self) -> None:
+        self.assertEqual(key_label_for_code("KEYCODE_BACK"), "Назад")
+        self.assertEqual(key_label_for_code("KEYCODE_VOLUME_UP"), "Громкость +")
+        self.assertEqual(key_label_for_code("KEYCODE_APP_SWITCH"), "Недавние приложения")
+        self.assertEqual(key_label_for_code("KEYCODE_A"), "")
+        self.assertEqual(key_label_for_code("KEYCODE_SPACE"), "")
 
 
 if __name__ == "__main__":

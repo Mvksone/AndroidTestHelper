@@ -52,6 +52,29 @@ KEY_LABELS = {
     "KEY_CAMERA": "Камера",
 }
 
+_KEYCODE_ALIASES = {
+    "KEYCODE_APP_SWITCH": "KEY_APP_SWITCH",
+    "KEYCODE_ESCAPE": "KEY_ESC",
+    "KEYCODE_VOLUME_UP": "KEY_VOLUMEUP",
+    "KEYCODE_VOLUME_DOWN": "KEY_VOLUMEDOWN",
+}
+
+
+def key_label_for_code(code: str) -> str:
+    """Человекочитаемая подпись для KEY_* или KEYCODE_* из getevent/logcat."""
+    key = (code or "").strip()
+    if key in ("KEY_SPACE", "KEYCODE_SPACE", "KEYCODE_DEL"):
+        # Пробел/Backspace — это текст, а не служебная кнопка.
+        return ""
+    if key in KEY_LABELS:
+        return KEY_LABELS[key]
+    alias = _KEYCODE_ALIASES.get(key)
+    if alias is not None:
+        return KEY_LABELS.get(alias, "")
+    if key.startswith("KEYCODE_"):
+        return KEY_LABELS.get("KEY_" + key[len("KEYCODE_"):], "")
+    return ""
+
 _SHIFT_KEYS = {"KEY_LEFTSHIFT", "KEY_RIGHTSHIFT"}
 
 # Пары «обычный символ / символ с Shift» для аппаратной клавиатуры.
@@ -100,6 +123,7 @@ class Gesture:
     text: str = ""
     duration: float = 0.0
     fingers: int = 1
+    event_time: float = 0.0
 
 
 @dataclass
@@ -205,12 +229,17 @@ class GetEventParser:
         now = self._now
 
         if event_type == "EV_SYN":
-            return self._handle_syn(code)
-        if event_type == "EV_KEY":
-            return self._handle_key(code, value, now)
-        if event_type == "EV_ABS":
-            return self._handle_abs(code, value)
-        return []
+            gestures = self._handle_syn(code)
+        elif event_type == "EV_KEY":
+            gestures = self._handle_key(code, value, now)
+        elif event_type == "EV_ABS":
+            gestures = self._handle_abs(code, value)
+        else:
+            gestures = []
+        for gesture in gestures:
+            if not gesture.event_time:
+                gesture.event_time = now
+        return gestures
 
     # ------------------------------------------------------------------ обработчики
     def _handle_syn(self, code: str) -> list[Gesture]:

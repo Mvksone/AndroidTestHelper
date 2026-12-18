@@ -11,6 +11,7 @@ import socket
 import subprocess
 import threading
 import time
+from pathlib import Path
 from typing import Any, Callable, Mapping
 
 from .ui_events import UiEvent
@@ -18,6 +19,34 @@ from .utils import hidden_subprocess_kwargs
 
 HELPER_PORT = 47654
 HELPER_PROTOCOL = 1
+HELPER_PACKAGE = "ru.axelot.athhelper"
+HELPER_SERVICE = f"{HELPER_PACKAGE}/{HELPER_PACKAGE}.AthAccessibilityService"
+
+
+def find_helper_apk(root: str | Path | None = None) -> Path | None:
+    """Найти APK помощника в репозитории или в результате Gradle-сборки."""
+    base = Path(root) if root is not None else Path(__file__).resolve().parent.parent
+    prebuilt = base / "android_helper" / "prebuilt"
+    candidates: list[Path] = []
+    if prebuilt.is_dir():
+        candidates.extend(
+            path
+            for path in prebuilt.glob("AthAccessibilityHelper*.apk")
+            if path.is_file()
+        )
+    if not candidates:
+        outputs = base / "android_helper" / "build" / "outputs" / "apk"
+        for variant in ("release", "debug"):
+            folder = outputs / variant
+            if folder.is_dir():
+                candidates.extend(
+                    path
+                    for path in folder.glob("AthAccessibilityHelper*.apk")
+                    if path.is_file()
+                )
+    if not candidates:
+        return None
+    return max(candidates, key=lambda path: (path.stat().st_mtime, path.name))
 
 
 def _clean_text(value: Any) -> str:
@@ -175,7 +204,7 @@ class HelperClient:
             text = output.decode("utf-8", errors="replace")
         else:
             text = str(output)
-        return "ru.axelot.athhelper" in text
+        return HELPER_PACKAGE in text
 
     def request_snapshot(self, timeout: float = 3.0) -> str | None:
         """Запросить у помощника XML текущей иерархии интерфейса."""

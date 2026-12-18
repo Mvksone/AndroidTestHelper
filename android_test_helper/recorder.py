@@ -17,7 +17,7 @@ from dataclasses import replace
 from pathlib import Path
 
 from .adb_client import AdbClient
-from .event_parser import Gesture, GetEventParser
+from .event_parser import Gesture, GetEventParser, key_label_for_code
 from .models import DisplayInfo, Step, TouchConfig, UiElement, now_local
 from .screen_context import (
     ScreenContext,
@@ -26,6 +26,7 @@ from .screen_context import (
     describe_ui_change,
     detect_form_change,
     fragment_short,
+    parse_key_event,
     parse_logcat_line,
     parse_touch_motion,
 )
@@ -223,6 +224,7 @@ class Recorder:
                 UiSnapshot | None,
                 ScreenContext,
                 str,
+                int,
             ]
         ] = deque(maxlen=50)
         self._helper_click_steps: deque[tuple[Step, str, float]] = deque(maxlen=50)
@@ -236,6 +238,12 @@ class Recorder:
         self._touch_dragging = False
         self._touch_down: tuple[float, float] | None = None
         self._touch_drag_recent_until = 0.0
+        self._touch_log_seen = False
+        self._touch_down_event_time = 0
+        self._recent_touches: deque[tuple[int, int, bool, float, float, float, float]] = (
+            deque(maxlen=20)
+        )
+        self._recent_key_steps: deque[tuple[str, float, float]] = deque(maxlen=50)
         self._events_field: UiElement | None = None
         self._events_field_key = ""
         self._events_field_seq = 0
@@ -320,6 +328,21 @@ class Recorder:
     def last_screenshot_error(self) -> str | None:
         return self._last_screenshot_error
 
+    @property
+    def helper_connected(self) -> bool:
+        """Подключён ли сейчас APK-помощник."""
+        return self._helper_active
+
+    @property
+    def helper_available(self) -> bool:
+        """Была ли служба помощника включена на устройстве при старте записи."""
+        return self._helper_available
+
+    @property
+    def helper_supported(self) -> bool:
+        """Передал ли клиент adb фабрику помощника."""
+        return self._helper_client is not None
+
     def _uses_events(self) -> bool:
         """Работает ли сейчас поток accessibility-событий."""
         return self._ui_mode == "events" and self._events_active
@@ -395,6 +418,10 @@ class Recorder:
             self._touch_dragging = False
             self._touch_down = None
             self._touch_drag_recent_until = 0.0
+            self._touch_log_seen = False
+            self._touch_down_event_time = 0
+            self._recent_touches.clear()
+        self._recent_key_steps.clear()
         self._events_field = None
         self._events_field_key = ""
         self._events_field_seq = 0
@@ -590,6 +617,22 @@ class Recorder:
             self._request_ui_refresh()
             return
         now = time.monotonic()
+        key_label = gesture.description.removeprefix("Нажата кнопка:").strip()
+        if gesture.action == "key":
+            key_time = gesture.event_time or 0.0
+            with self._step_lock:
+                while (
+                    self._recent_key_steps
+                    and now - self._recent_key_steps[0][2] > 2.0
+                ):
+                    self._recent_key_steps.popleft()
+                for old_label, old_time, old_moment in self._recent_key_steps:
+                    if old_label != key_label:
+                        continue
+                    if key_time and old_time and abs(key_time - old_time) <= 0.2:
+                        return
+                    if (not key_time or not old_time) and now - old_moment <= 0.3:
+                        return
         if self._semantic_events_active():
             if gesture.action in ("tap", "long_press") and self._consume_helper_click_step(
                 gesture.action, now
@@ -657,6 +700,10 @@ class Recorder:
                 self._last_scroll_step = step
                 self._last_scroll_step_time = action_time
                 self._last_scroll_container = self._scroll_container_of(element)
+            if gesture.action == "key":
+                self._recent_key_steps.append(
+                    (key_label, gesture.event_time or 0.0, action_time)
+                )
         self._queue.put((step, self._screenshot_delay))
         self._apply_pending_event_result(step)
         if self._semantic_events_active() and gesture.action in ("tap", "long_press"):
@@ -739,6 +786,17 @@ class Recorder:
                 touch = parse_touch_motion(line)
                 if touch is not None:
                     self._handle_touch_motion(touch)
+                key_event = parse_key_event(line)
+                if key_event is not None and key_event.action == "ACTION_DOWN":
+                    key_label = key_label_for_code(key_event.key_code)
+                    if key_label:
+                        self._append_gesture(
+                            Gesture(
+                                "key",
+                                f"Нажата кнопка: {key_label}",
+                                event_time=(key_event.event_time or 0) / 1000.0,
+                            )
+                        )
                 event = parse_logcat_line(line, self._package)
                 if event.activity or event.fragment:
                     self._schedule_context_transition(event)
@@ -754,10 +812,12 @@ class Recorder:
         """Отследить перетаскивание по строкам MotionEvent из logcat."""
         now = time.monotonic()
         with self._touch_lock:
+            self._touch_log_seen = True
             if touch.action == "ACTION_DOWN":
                 self._touch_active = True
                 self._touch_dragging = False
                 self._touch_down = (touch.x, touch.y)
+                self._touch_down_event_time = touch.event_time
                 self._touch_drag_recent_until = 0.0
                 return
             if touch.action == "ACTION_MOVE":
@@ -771,15 +831,46 @@ class Recorder:
                     self._touch_dragging = True
                 return
             if touch.action in ("ACTION_UP", "ACTION_CANCEL"):
+                if self._touch_down is not None:
+                    self._recent_touches.append(
+                        (
+                            self._touch_down_event_time,
+                            touch.event_time,
+                            self._touch_dragging,
+                            self._touch_down[0],
+                            self._touch_down[1],
+                            touch.x,
+                            touch.y,
+                        )
+                    )
                 if self._touch_dragging:
                     self._touch_drag_recent_until = now + 0.35
                 self._touch_active = False
                 self._touch_dragging = False
                 self._touch_down = None
+                self._touch_down_event_time = 0
 
     def _is_touch_dragging(self, now: float) -> bool:
         with self._touch_lock:
             return self._touch_dragging or now < self._touch_drag_recent_until
+
+    def _helper_click_allowed(self, event_time: int, now: float) -> bool:
+        """Соответствует ли helper-клик реальному касанию из logcat."""
+        if self._is_touch_dragging(now):
+            return False
+        with self._touch_lock:
+            if not self._touch_log_seen or not event_time:
+                return True
+            if self._touch_active and not self._touch_dragging:
+                down = self._touch_down_event_time
+                if not down or down - 200 <= event_time <= down + 5000:
+                    return True
+            for down, up, dragged, *_xy in self._recent_touches:
+                if dragged or not down or not up:
+                    continue
+                if down - 150 <= event_time <= up + 500:
+                    return True
+            return False
 
     def _stop_logcat(self) -> None:
         with self._logcat_lock:
@@ -1337,6 +1428,7 @@ class Recorder:
                         snapshot,
                         context,
                         event.scroll_container,
+                        event.event_time,
                     )
                 )
         if matched is not None:
@@ -1378,6 +1470,7 @@ class Recorder:
                 UiSnapshot | None,
                 ScreenContext,
                 str,
+                int,
             ]
         ] = []
         with self._step_lock:
@@ -1397,8 +1490,9 @@ class Recorder:
             snapshot,
             context,
             scroll_container,
+            event_time,
         ) in pending:
-            if from_helper and self._is_touch_dragging(now):
+            if from_helper and not self._helper_click_allowed(event_time, now):
                 continue
             if action == "long_press":
                 description = f"Долгое нажатие: {describe_element(element)}"
@@ -1498,14 +1592,22 @@ class Recorder:
         return bool(step_container) and step_container == scroll_key
 
     def _handle_scroll_event(self, event: UiEvent, now: float) -> None:
+        if self._touch_log_seen and not self._is_touch_dragging(now):
+            # Layout/фокус списка после перехода — не действие пользователя.
+            return
         self._last_scroll_time = now
         element = event.to_element()
         scroll_key = event.scroll_container or element.resource_id or ""
         target = element if element.label or element.class_name else None
         with self._step_lock:
+            touch_log_seen = self._touch_log_seen
             kept = []
             for entry in self._pending_click_events:
-                if entry[4] and now - entry[2] <= 1.0:
+                if (
+                    not touch_log_seen
+                    and entry[4]
+                    and now - entry[2] <= 1.0
+                ):
                     entry_key = entry[7]
                     if not scroll_key or not entry_key or entry_key == scroll_key:
                         continue

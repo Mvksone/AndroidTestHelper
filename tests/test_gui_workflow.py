@@ -132,6 +132,56 @@ class FakeClient:
         return PNG
 
 
+class FakeGuiHelper:
+    def __init__(self) -> None:
+        self.on_event = None
+        self.on_state = None
+        self.started = False
+        self.stopped = False
+        self.connected = False
+
+    def start(self, on_event, on_state=None) -> None:
+        self.on_event = on_event
+        self.on_state = on_state
+        self.started = True
+        self._set_connected(True)
+
+    def stop(self) -> None:
+        self.stopped = True
+        self._set_connected(False)
+
+    def is_service_enabled(self) -> bool:
+        return True
+
+    def request_snapshot(self, timeout: float = 3.0):
+        return UI_XML
+
+    def _set_connected(self, connected: bool) -> None:
+        self.connected = bool(connected)
+        if self.on_state is not None:
+            self.on_state(self.connected)
+
+
+class FakeClientWithHelper(FakeClient):
+    def __init__(self) -> None:
+        super().__init__()
+        self.helpers: list[FakeGuiHelper] = []
+        self.installed_apks: list[tuple[str, str]] = []
+        self.enabled_helpers: list[str] = []
+
+    def create_helper_client(self, serial):
+        helper = FakeGuiHelper()
+        self.helpers.append(helper)
+        return helper
+
+    def install_apk(self, serial: str, apk_path: str) -> str:
+        self.installed_apks.append((serial, apk_path))
+        return "Success"
+
+    def enable_helper_service(self, serial: str) -> None:
+        self.enabled_helpers.append(serial)
+
+
 COMMIT = "abcdef1234567890abcdef1234567890abcdef12"
 
 
@@ -330,6 +380,194 @@ class GuiWorkflowTests(unittest.TestCase):
                     if not app._closed:
                         app._on_close()
             self.assertFalse(app._recording)
+        try:
+            root.destroy()
+        except tk.TclError:
+            pass
+
+    def test_helper_connection_indicator(self) -> None:
+        try:
+            root = tk.Tk()
+        except tk.TclError as exc:
+            self.skipTest(f"Нет графического окружения для Tk: {exc}")
+        root.withdraw()
+        with tempfile.TemporaryDirectory(prefix="ath_gui_helper_") as tmp:
+            tmp_path = Path(tmp)
+            fake_adb = tmp_path / ("adb.exe" if os.name == "nt" else "adb")
+            fake_adb.write_bytes(b"fake")
+            config_path = tmp_path / "settings.json"
+            save_config(
+                AppConfig(
+                    adb_path=str(fake_adb),
+                    device_serial="emulator-5554",
+                    package_name="com.example.app",
+                    project_path=str(tmp_path / "repo"),
+                ),
+                config_path,
+            )
+            client = FakeClientWithHelper()
+            errors: list[str] = []
+
+            def record_error(title, message, **kwargs):
+                errors.append(f"{title}: {message}")
+
+            with (
+                patch("android_test_helper.gui.messagebox.askyesno", return_value=False),
+                patch("android_test_helper.gui.messagebox.showerror", side_effect=record_error),
+                patch("android_test_helper.gui.messagebox.showwarning", side_effect=record_error),
+                patch("android_test_helper.gui.messagebox.showinfo", side_effect=record_error),
+            ):
+                app = AndroidTestHelperApp(
+                    root,
+                    config_path=config_path,
+                    auto_refresh=False,
+                    client_factory=lambda path: client,
+                    git_reader=fake_git,
+                    adb_finder=lambda: str(fake_adb),
+                )
+                try:
+                    app._startup()
+                    self.assertTrue(
+                        pump(root, lambda: len(client.helpers) == 1),
+                        app.message_label.cget("text"),
+                    )
+                    monitor = client.helpers[0]
+                    self.assertTrue(monitor.started)
+                    self.assertTrue(
+                        pump(
+                            root,
+                            lambda: app.helper_status_label.cget("text") == "● Подключён",
+                        )
+                    )
+
+                    monitor._set_connected(False)
+                    self.assertTrue(
+                        pump(
+                            root,
+                            lambda: app.helper_status_label.cget("text") == "○ Не подключён",
+                        )
+                    )
+                    monitor._set_connected(True)
+                    self.assertTrue(
+                        pump(
+                            root,
+                            lambda: app.helper_status_label.cget("text") == "● Подключён",
+                        )
+                    )
+
+                    app.start_recording()
+                    self.assertTrue(
+                        pump(root, lambda: app._recording),
+                        f"message={app.message_label.cget('text')} errors={errors}",
+                    )
+                    self.assertTrue(monitor.stopped)
+                    self.assertEqual(len(client.helpers), 2)
+                    self.assertTrue(client.helpers[1].started)
+                    self.assertIn("Подключён", app.helper_status_label.cget("text"))
+
+                    app.stop_recording()
+                    self.assertTrue(
+                        pump(root, lambda: len(client.helpers) == 3),
+                        f"errors={errors}",
+                    )
+                    self.assertTrue(client.helpers[1].stopped)
+                    self.assertTrue(client.helpers[2].started)
+                    self.assertTrue(
+                        pump(
+                            root,
+                            lambda: "Подключён" in app.helper_status_label.cget("text"),
+                        )
+                    )
+                    self.assertEqual(errors, [])
+                finally:
+                    if not app._closed:
+                        app._on_close()
+        try:
+            root.destroy()
+        except tk.TclError:
+            pass
+
+    def test_install_helper_button(self) -> None:
+        try:
+            root = tk.Tk()
+        except tk.TclError as exc:
+            self.skipTest(f"Нет графического окружения для Tk: {exc}")
+        root.withdraw()
+        with tempfile.TemporaryDirectory(prefix="ath_gui_install_") as tmp:
+            tmp_path = Path(tmp)
+            fake_adb = tmp_path / ("adb.exe" if os.name == "nt" else "adb")
+            fake_adb.write_bytes(b"fake")
+            fake_apk = tmp_path / "AthAccessibilityHelper-1.0.apk"
+            fake_apk.write_bytes(b"fake-apk")
+            config_path = tmp_path / "settings.json"
+            save_config(
+                AppConfig(
+                    adb_path=str(fake_adb),
+                    device_serial="emulator-5554",
+                    package_name="com.example.app",
+                    project_path=str(tmp_path / "repo"),
+                ),
+                config_path,
+            )
+            client = FakeClientWithHelper()
+            errors: list[str] = []
+
+            def record_error(title, message, **kwargs):
+                errors.append(f"{title}: {message}")
+
+            with (
+                patch("android_test_helper.gui.find_helper_apk", return_value=fake_apk),
+                patch("android_test_helper.gui.messagebox.askyesno", return_value=False),
+                patch("android_test_helper.gui.messagebox.showerror", side_effect=record_error),
+                patch("android_test_helper.gui.messagebox.showwarning", side_effect=record_error),
+                patch("android_test_helper.gui.messagebox.showinfo", side_effect=record_error),
+            ):
+                app = AndroidTestHelperApp(
+                    root,
+                    config_path=config_path,
+                    auto_refresh=False,
+                    client_factory=lambda path: client,
+                    git_reader=fake_git,
+                    adb_finder=lambda: str(fake_adb),
+                )
+                try:
+                    app._startup()
+                    self.assertTrue(
+                        pump(root, lambda: len(client.helpers) == 1),
+                        app.message_label.cget("text"),
+                    )
+                    self.assertEqual(str(app.helper_install_button["state"]), "normal")
+                    monitor = client.helpers[0]
+
+                    app.install_helper()
+                    self.assertTrue(
+                        pump(
+                            root,
+                            lambda: client.installed_apks
+                            and not app._busy
+                            and len(client.helpers) == 2,
+                        ),
+                        f"message={app.message_label.cget('text')} errors={errors}",
+                    )
+                    self.assertEqual(
+                        client.installed_apks,
+                        [("emulator-5554", str(fake_apk))],
+                    )
+                    self.assertEqual(client.enabled_helpers, ["emulator-5554"])
+                    self.assertTrue(monitor.stopped)
+                    self.assertTrue(client.helpers[1].started)
+                    self.assertTrue(
+                        pump(
+                            root,
+                            lambda: app.helper_status_label.cget("text") == "● Подключён",
+                        )
+                    )
+                    self.assertIn("установлен и включён", app.message_label.cget("text"))
+                    self.assertEqual(str(app.helper_install_button["state"]), "normal")
+                    self.assertEqual(errors, [])
+                finally:
+                    if not app._closed:
+                        app._on_close()
         try:
             root.destroy()
         except tk.TclError:

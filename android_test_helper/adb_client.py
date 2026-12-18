@@ -14,6 +14,7 @@ from .adb_parsing import (
     parse_surface_orientation,
     parse_wm_size,
 )
+from .helper_client import HELPER_PACKAGE, HELPER_SERVICE
 from .models import AndroidInfo, AppInfo, Device, DisplayInfo, TouchConfig
 from .screen_context import parse_activity_from_dumpsys
 from .utils import hidden_subprocess_kwargs
@@ -151,6 +152,44 @@ class AdbClient:
             raise AdbError("UIAutomator вернул пустую иерархию интерфейса.")
         return xml
 
+    def install_apk(self, serial: str, apk_path: str) -> str:
+        """Установить или обновить APK на устройстве."""
+        return self._run_text(["install", "-r", str(apk_path)], serial=serial, timeout=120)
+
+    def enable_helper_service(self, serial: str) -> None:
+        """Включить AccessibilityService помощника, сохранив другие службы."""
+        current = self._shell(
+            "settings",
+            "get",
+            "secure",
+            "enabled_accessibility_services",
+            serial=serial,
+            timeout=10,
+        ).strip()
+        if current.lower() in ("", "null", "none"):
+            current = ""
+        services = [item.strip() for item in current.split(":") if item.strip()]
+        if not any(item.startswith(f"{HELPER_PACKAGE}/") for item in services):
+            services.append(HELPER_SERVICE)
+        self._shell(
+            "settings",
+            "put",
+            "secure",
+            "enabled_accessibility_services",
+            ":".join(services),
+            serial=serial,
+            timeout=10,
+        )
+        self._shell(
+            "settings",
+            "put",
+            "secure",
+            "accessibility_enabled",
+            "1",
+            serial=serial,
+            timeout=10,
+        )
+
     # Псевдоним на случай использования из другого кода.
     def get_ui_hierarchy(self, serial: str, timeout: float = 12.0) -> str:
         return self.dump_ui_hierarchy(serial, timeout=timeout)
@@ -196,7 +235,10 @@ class AdbClient:
             raise AdbError(f"Не удалось запустить uiautomator events: {exc}") from exc
 
     def start_getevent(self, serial: str) -> subprocess.Popen:
-        command = self._base_command(["shell", "getevent", "-lt"], serial)
+        # Принудительный PTY переводит stdout getevent в построчный режим:
+        # без него клавиши (Back/Home/громкость) копятся в буфере adb и
+        # приходят с задержкой в несколько секунд.
+        command = self._base_command(["shell", "-t", "-t", "getevent", "-lt"], serial)
         try:
             return self._popen_factory(
                 command,

@@ -160,13 +160,24 @@ def field_xml(text: str) -> str:
     )
 
 
-def motion_line(action: str, x: float, y: float) -> str:
+def motion_line(action: str, x: float, y: float, event_time: int = 0) -> str:
+    timing = f", eventTime={event_time}" if event_time else ""
     return (
         "12-18 13:50:49.000  6918  6918 I LoadTaskActivity: "
         "Событие касания экрана MotionEvent { "
         f"action={action}, actionButton=0, id[0]=0, "
         f"x[0]={x}, y[0]={y}, toolType[0]=TOOL_TYPE_FINGER, "
-        "pointerCount=1 }"
+        f"pointerCount=1{timing} }}"
+    )
+
+
+def key_line(action: str, key_code: str, event_time: int) -> str:
+    return (
+        "12-18 14:20:15.062  6918  6918 I LoadTaskActivity: "
+        "Событие физической кнопки KeyEvent { "
+        f"action={action}, keyCode={key_code}, scanCode=158, "
+        f"metaState=0, flags=0x8, repeatCount=0, eventTime={event_time}, "
+        f"downTime={event_time}, deviceId=0, source=0x101 }}"
     )
 
 
@@ -2005,6 +2016,117 @@ class RecorderTests(unittest.TestCase):
                     wait_until(
                         lambda: recorder._touch_active
                         and not recorder._is_touch_dragging(time.monotonic())
+                    )
+                )
+                adb.helper.on_event(click_event)
+                self.assertTrue(wait_until(lambda: recorder.step_count() == 1))
+                self.assertEqual(recorder.snapshot_steps()[0].action, "tap")
+            finally:
+                recorder.close()
+
+    def test_logcat_back_key_records_step_and_dedupes_getevent(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="ath_rec_") as tmp:
+            adb = HelperLogcatUiFakeAdb(
+                BUTTON_XML,
+                [key_line("ACTION_DOWN", "KEYCODE_BACK", 2390837)],
+                lines=[ev("EV_KEY", "KEY_BACK", 1, 2390.837)],
+            )
+            recorder = Recorder(
+                adb,
+                "emulator-5554",
+                DISPLAY,
+                TOUCH,
+                screenshot_delay=0.01,
+                temp_root=tmp,
+                package="com.example.app",
+            )
+            try:
+                recorder.start()
+                self.assertTrue(wait_until(lambda: recorder.step_count() == 1))
+                time.sleep(0.3)
+                steps = recorder.snapshot_steps()
+                self.assertEqual(len(steps), 1)
+                self.assertEqual(steps[0].action, "key")
+                self.assertEqual(humanize_step(steps[0]), "Нажал кнопку «Назад»")
+            finally:
+                recorder.close()
+
+    def test_helper_click_without_real_touch_is_suppressed(self) -> None:
+        click_event = UiEvent(
+            event_type=TYPE_VIEW_CLICKED,
+            package="com.example.app",
+            class_name="android.view.ViewGroup",
+            content_desc="Фоторюкзак",
+            bounds=(10, 100, 240, 200),
+            clickable=True,
+            event_time=9000,
+        )
+        with tempfile.TemporaryDirectory(prefix="ath_rec_") as tmp:
+            adb = HelperLogcatUiFakeAdb(
+                BUTTON_XML,
+                [
+                    motion_line("ACTION_DOWN", 100, 500, 1000),
+                    motion_line("ACTION_UP", 100, 500, 1100),
+                ],
+                lines=[],
+            )
+            recorder = Recorder(
+                adb,
+                "emulator-5554",
+                DISPLAY,
+                TOUCH,
+                screenshot_delay=0.01,
+                temp_root=tmp,
+                package="com.example.app",
+            )
+            try:
+                recorder.start()
+                self.assertTrue(
+                    wait_until(
+                        lambda: recorder._touch_log_seen
+                        and not recorder._touch_active
+                    )
+                )
+                adb.helper.on_event(click_event)
+                time.sleep(0.4)
+                self.assertEqual(recorder.snapshot_steps(), [])
+            finally:
+                recorder.close()
+
+    def test_helper_click_with_real_touch_is_recorded(self) -> None:
+        click_event = UiEvent(
+            event_type=TYPE_VIEW_CLICKED,
+            package="com.example.app",
+            class_name="android.view.ViewGroup",
+            content_desc="Контроль",
+            bounds=(10, 100, 240, 200),
+            clickable=True,
+            event_time=1100,
+        )
+        with tempfile.TemporaryDirectory(prefix="ath_rec_") as tmp:
+            adb = HelperLogcatUiFakeAdb(
+                BUTTON_XML,
+                [
+                    motion_line("ACTION_DOWN", 100, 500, 1000),
+                    motion_line("ACTION_UP", 100, 500, 1100),
+                ],
+                lines=[],
+            )
+            recorder = Recorder(
+                adb,
+                "emulator-5554",
+                DISPLAY,
+                TOUCH,
+                screenshot_delay=0.01,
+                temp_root=tmp,
+                package="com.example.app",
+            )
+            try:
+                recorder.start()
+                self.assertTrue(
+                    wait_until(
+                        lambda: recorder._touch_log_seen
+                        and not recorder._touch_active
                     )
                 )
                 adb.helper.on_event(click_event)

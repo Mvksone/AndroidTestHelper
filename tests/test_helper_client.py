@@ -5,11 +5,17 @@ from __future__ import annotations
 import json
 import socket
 import subprocess
+import tempfile
 import threading
 import time
 import unittest
+from pathlib import Path
 
-from android_test_helper.helper_client import HelperClient, parse_helper_event
+from android_test_helper.helper_client import (
+    HelperClient,
+    find_helper_apk,
+    parse_helper_event,
+)
 
 
 def wait_until(predicate, timeout: float = 3.0) -> bool:
@@ -163,6 +169,37 @@ class HelperClientTests(unittest.TestCase):
                 server.close()
             except OSError:
                 pass
+
+
+class FindHelperApkTests(unittest.TestCase):
+    def test_prefers_prebuilt_apk(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="ath_apk_") as tmp:
+            root = Path(tmp)
+            prebuilt = root / "android_helper" / "prebuilt"
+            prebuilt.mkdir(parents=True)
+            apk = prebuilt / "AthAccessibilityHelper-1.0.apk"
+            apk.write_bytes(b"apk")
+            build_dir = root / "android_helper" / "build" / "outputs" / "apk" / "debug"
+            build_dir.mkdir(parents=True)
+            (build_dir / "AthAccessibilityHelper-debug.apk").write_bytes(b"apk")
+            self.assertEqual(find_helper_apk(root), apk)
+
+    def test_falls_back_to_build_output(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="ath_apk_") as tmp:
+            root = Path(tmp)
+            build_dir = root / "android_helper" / "build" / "outputs" / "apk" / "debug"
+            build_dir.mkdir(parents=True)
+            apk = build_dir / "AthAccessibilityHelper-debug.apk"
+            apk.write_bytes(b"apk")
+            self.assertEqual(find_helper_apk(root), apk)
+
+    def test_ignores_other_apk_files(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="ath_apk_") as tmp:
+            root = Path(tmp)
+            prebuilt = root / "android_helper" / "prebuilt"
+            prebuilt.mkdir(parents=True)
+            (prebuilt / "SomeOtherApp.apk").write_bytes(b"apk")
+            self.assertIsNone(find_helper_apk(root))
 
 
 if __name__ == "__main__":
