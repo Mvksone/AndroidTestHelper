@@ -895,6 +895,42 @@ class RecorderTests(unittest.TestCase):
             finally:
                 recorder.close()
 
+    def test_diagnostics_counts_expired_results_and_resets_on_start(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="ath_rec_") as tmp:
+            recorder = Recorder(
+                FakeAdb(lines=[]),
+                "emulator-5554",
+                DISPLAY,
+                TOUCH,
+                screenshot_delay=0.01,
+                temp_root=tmp,
+            )
+            try:
+                recorder._count("helper_clicks_without_touch", 2)
+                self.assertEqual(
+                    recorder.diagnostics["helper_clicks_without_touch"], 2
+                )
+                recorder.start()
+                self.assertEqual(
+                    recorder.diagnostics["helper_clicks_without_touch"], 0
+                )
+
+                recorder._pending_event_results.append(
+                    (time.monotonic() - 3.0, "старый результат")
+                )
+                step = Step("tap", "Тап")
+                recorder._apply_pending_event_result(step)
+                self.assertEqual(step.result, "")
+                self.assertEqual(
+                    recorder.diagnostics["pending_results_expired"], 1
+                )
+                self.assertIn(
+                    "Просроченные отложенные результаты: 1",
+                    recorder.diagnostics_text(),
+                )
+            finally:
+                recorder.close()
+
     def test_events_mode_enriches_tap_from_accessibility_event(self) -> None:
         click_event = (
             "12-15 13:52:25.123 EventType: TYPE_VIEW_CLICKED; EventTime: 185419; "
@@ -1861,6 +1897,9 @@ class RecorderTests(unittest.TestCase):
                 with recorder._step_lock:
                     self.assertEqual(len(recorder._pending_touch_steps), 1)
                     self.assertEqual(len(recorder._pending_click_events), 1)
+                self.assertEqual(
+                    recorder.diagnostics["click_touch_geometry_mismatch"], 1
+                )
 
                 recorder._handle_click_event(
                     first_click, time.monotonic(), from_helper=True
@@ -1905,6 +1944,9 @@ class RecorderTests(unittest.TestCase):
                 self.assertNotIn("Вторая", steps[0].description)
                 with recorder._step_lock:
                     self.assertEqual(len(recorder._pending_click_events), 1)
+                self.assertEqual(
+                    recorder.diagnostics["click_touch_geometry_mismatch"], 1
+                )
 
                 recorder._flush_pending_click_events(time.monotonic() + 1.0)
                 steps = recorder.snapshot_steps()
@@ -2140,7 +2182,14 @@ class RecorderTests(unittest.TestCase):
                     wait_until(lambda: recorder._is_touch_dragging(time.monotonic()))
                 )
                 adb.helper.on_event(click_event)
-                time.sleep(0.4)
+                self.assertTrue(
+                    wait_until(
+                        lambda: recorder.diagnostics[
+                            "helper_clicks_suppressed_drag"
+                        ]
+                        == 1
+                    )
+                )
                 self.assertEqual(recorder.snapshot_steps(), [])
             finally:
                 recorder.close()
@@ -2265,7 +2314,14 @@ class RecorderTests(unittest.TestCase):
                     )
                 )
                 adb.helper.on_event(click_event)
-                time.sleep(0.4)
+                self.assertTrue(
+                    wait_until(
+                        lambda: recorder.diagnostics[
+                            "helper_clicks_without_touch"
+                        ]
+                        == 1
+                    )
+                )
                 self.assertEqual(recorder.snapshot_steps(), [])
             finally:
                 recorder.close()

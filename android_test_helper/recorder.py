@@ -124,6 +124,19 @@ _DIALOG_CLASS_MARKERS = ("dialog", "popup", "sheet", "menu")
 _LOGCAT_FLUSH_LINES = 50
 _LOGCAT_FLUSH_INTERVAL = 0.5
 
+# Счётчики диагностики: помогают понять, где отбрасываются события и результаты.
+_DIAGNOSTIC_LABELS: dict[str, str] = {
+    "ui_diff_deferred": "UI-различия, отложенные до анализа шага",
+    "helper_clicks_suppressed_drag": "Клики помощника, подавленные перетаскиванием",
+    "helper_clicks_without_touch": "Клики помощника без реального касания",
+    "clicks_cancelled_by_scroll": "Клики, отменённые прокруткой",
+    "click_touch_geometry_mismatch": "Несовпадения клика и касания по геометрии",
+    "pending_results_expired": "Просроченные отложенные результаты",
+    "results_without_post_snapshot": (
+        "Результаты без пост-снимка до следующего действия"
+    ),
+}
+
 
 class Recorder:
     """Записывает шаги и складывает скриншоты во временную папку сессии."""
@@ -178,6 +191,10 @@ class Recorder:
         self._closing = False
         self._error: str | None = None
         self._diagnostic = ""
+        self._diagnostics_lock = threading.Lock()
+        self._diagnostics: dict[str, int] = {
+            name: 0 for name in _DIAGNOSTIC_LABELS
+        }
         self._counter = 0
         self._started_monotonic: float | None = None
         self._last_screenshot_error: str | None = None
@@ -385,6 +402,33 @@ class Recorder:
         with self._step_lock:
             return [replace(step) for step in self._steps]
 
+    @property
+    def diagnostics(self) -> dict[str, int]:
+        """Копия счётчиков диагностики текущей сессии."""
+        with self._diagnostics_lock:
+            return dict(self._diagnostics)
+
+    def diagnostics_text(self) -> str:
+        """Текстовая сводка счётчиков для лога или отчёта об ошибке."""
+        counts = self.diagnostics
+        lines = ["Диагностика Recorder:"]
+        for name, label in _DIAGNOSTIC_LABELS.items():
+            lines.append(f"- {label}: {counts.get(name, 0)}")
+        for name, value in counts.items():
+            if name not in _DIAGNOSTIC_LABELS:
+                lines.append(f"- {name}: {value}")
+        return "\n".join(lines)
+
+    def _count(self, name: str, amount: int = 1) -> None:
+        if amount <= 0:
+            return
+        with self._diagnostics_lock:
+            self._diagnostics[name] = self._diagnostics.get(name, 0) + amount
+
+    def _reset_diagnostics(self) -> None:
+        with self._diagnostics_lock:
+            self._diagnostics = {name: 0 for name in _DIAGNOSTIC_LABELS}
+
     # ------------------------------------------------------------------ запуск и остановка
     def start(self) -> None:
         if self._closed:
@@ -394,6 +438,7 @@ class Recorder:
         self._stop_event.clear()
         self._error = None
         self._diagnostic = ""
+        self._reset_diagnostics()
         self._parser = GetEventParser(self._display, self._touch)
         with self._snapshot_lock:
             self._ui_snapshot = None
@@ -1260,6 +1305,7 @@ class Recorder:
                 self._pending_event_results
                 and now - self._pending_event_results[0][0] > 2.0
             ):
+                self._count("pending_results_expired")
                 self._pending_event_results.popleft()
 
     def _apply_pending_event_result(self, step: Step) -> None:
@@ -1272,6 +1318,7 @@ class Recorder:
                 self._pending_event_results
                 and now - self._pending_event_results[0][0] > 2.0
             ):
+                self._count("pending_results_expired")
                 self._pending_event_results.popleft()
             if not self._pending_event_results:
                 return
@@ -1483,6 +1530,7 @@ class Recorder:
                 if step.action != action:
                     continue
                 if self._click_matches_touch(element, point) is False:
+                    self._count("click_touch_geometry_mismatch")
                     continue
                 try:
                     del self._pending_touch_steps[index]
@@ -1531,6 +1579,7 @@ class Recorder:
                 if event_action != action or now - moment > 2.0:
                     continue
                 if self._click_matches_touch(element, point) is False:
+                    self._count("click_touch_geometry_mismatch")
                     continue
                 try:
                     del self._pending_click_events[index]
@@ -1577,6 +1626,10 @@ class Recorder:
             event_time,
         ) in pending:
             if from_helper and not self._helper_click_allowed(event_time, now):
+                if self._is_touch_dragging(now):
+                    self._count("helper_clicks_suppressed_drag")
+                else:
+                    self._count("helper_clicks_without_touch")
                 continue
             if action == "long_press":
                 description = f"Долгое нажатие: {describe_element(element)}"
@@ -1689,6 +1742,7 @@ class Recorder:
         with self._step_lock:
             touch_log_seen = self._touch_log_seen
             kept = []
+            cancelled_by_scroll = 0
             for entry in self._pending_click_events:
                 if (
                     not touch_log_seen
@@ -1697,10 +1751,13 @@ class Recorder:
                 ):
                     entry_key = entry[7]
                     if not scroll_key or not entry_key or entry_key == scroll_key:
+                        cancelled_by_scroll += 1
                         continue
                 kept.append(entry)
             self._pending_click_events.clear()
             self._pending_click_events.extend(kept)
+            if cancelled_by_scroll:
+                self._count("clicks_cancelled_by_scroll", cancelled_by_scroll)
             open_step = self._open_scroll_step_locked()
             if open_step is not None and self._scroll_step_matches(
                 open_step, scroll_key, target
@@ -2298,6 +2355,7 @@ class Recorder:
         with self._step_lock:
             if self._pending_click_events:
                 # Действие ещё не оформлено как шаг; результат подхватит его анализ.
+                self._count("ui_diff_deferred")
                 return
             if now - self._last_scroll_time <= 0.6:
                 # Изменения содержимого при прокрутке не являются отдельными шагами.
@@ -2730,6 +2788,7 @@ class Recorder:
                 # Следующее действие уже произошло, а снимок после текущего
                 # не успел появиться. Приписывать изменение экрана этому шагу
                 # было бы ошибкой.
+                self._count("results_without_post_snapshot")
                 return
             if not (self._ui_enabled and self._ui_dump is not None):
                 return
@@ -2740,6 +2799,7 @@ class Recorder:
             self._store_snapshot(fetched)
             self._process_snapshot_for_input(fetched, time.monotonic())
             if self._next_action_time(id(step), action_time) is not None:
+                self._count("results_without_post_snapshot")
                 return
             entry = self._history_snapshot(action_time, None)
             if entry is None:
