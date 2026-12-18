@@ -12,7 +12,7 @@ from android_test_helper.models import DisplayInfo, Step, TouchConfig, UiElement
 from android_test_helper.recorder import Recorder
 from android_test_helper.report import humanize_step
 from android_test_helper.screen_context import parse_logcat_line
-from android_test_helper.ui_hierarchy import field_key as ui_field_key
+from android_test_helper.ui_hierarchy import UiSnapshot, field_key as ui_field_key
 from android_test_helper.ui_events import (
     TYPE_VIEW_CLICKED,
     TYPE_VIEW_SCROLLED,
@@ -1509,6 +1509,32 @@ class RecorderTests(unittest.TestCase):
                 self.assertEqual(len(changes), 1)
             finally:
                 recorder.close()
+
+    def test_snapshot_comparison_tracks_interaction_flags(self) -> None:
+        for attribute in ("long-clickable", "scrollable", "focusable", "checkable"):
+            with self.subTest(attribute=attribute):
+                first = UiSnapshot.from_xml(
+                    hierarchy_xml(
+                        '<node index="1" text="Кнопка" '
+                        'resource-id="com.example.app:id/button" '
+                        'class="android.widget.Button" '
+                        'package="com.example.app" clickable="true" '
+                        f'{attribute}="false" bounds="[100,1000][980,1400]" />'
+                    )
+                )
+                second = UiSnapshot.from_xml(
+                    hierarchy_xml(
+                        '<node index="1" text="Кнопка" '
+                        'resource-id="com.example.app:id/button" '
+                        'class="android.widget.Button" '
+                        'package="com.example.app" clickable="true" '
+                        f'{attribute}="true" bounds="[100,1000][980,1400]" />'
+                    )
+                )
+                self.assertNotEqual(
+                    Recorder._snapshot_signature(first),
+                    Recorder._snapshot_signature(second),
+                )
 
     def test_poll_merges_text_changes_into_one_input_step(self) -> None:
         with tempfile.TemporaryDirectory(prefix="ath_rec_") as tmp:
