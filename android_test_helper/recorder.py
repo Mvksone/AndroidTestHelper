@@ -213,7 +213,9 @@ class Recorder:
         self._events_proc = None
         self._events_thread: threading.Thread | None = None
         self._events_stop = threading.Event()
-        self._pending_touch_steps: deque[tuple[Step, float]] = deque(maxlen=50)
+        self._pending_touch_steps: deque[
+            tuple[Step, float, tuple[int, int] | None]
+        ] = deque(maxlen=50)
         self._pending_click_events: deque[
             tuple[
                 str,
@@ -697,7 +699,7 @@ class Recorder:
             self._action_events.append((id(step), action_time))
             self._step_pre[id(step)] = (snapshot, context, action_time)
             if self._semantic_events_active() and gesture.action in ("tap", "long_press"):
-                self._pending_touch_steps.append((step, action_time))
+                self._pending_touch_steps.append((step, action_time, gesture.start))
             if gesture.action in ("swipe", "multi"):
                 self._last_scroll_step = step
                 self._last_scroll_step_time = action_time
@@ -712,7 +714,9 @@ class Recorder:
         self._apply_pending_event_result(step)
         if self._semantic_events_active() and gesture.action in ("tap", "long_press"):
             now = time.monotonic()
-            self._match_pending_click_to_touch(step, gesture.action, now)
+            self._match_pending_click_to_touch(
+                step, gesture.action, now, gesture.start
+            )
             self._flush_pending_click_events(now)
 
     def _handle_hardware_text(self, gesture: Gesture) -> None:
@@ -1381,6 +1385,24 @@ class Recorder:
                 step.description = f"Тап: {describe_element(element)}"
         self._apply_pending_event_result(step)
 
+    @staticmethod
+    def _click_matches_touch(
+        element: UiElement, point: tuple[int, int] | None
+    ) -> bool | None:
+        """Попадает ли точка касания в границы элемента.
+
+        ``None`` означает, что геометрии недостаточно (например, событие
+        uiautomator events не содержит bounds) и нужно оставить прежнее
+        сопоставление только по типу действия.
+        """
+        if point is None:
+            return None
+        left, top, right, bottom = element.bounds
+        if right <= left or bottom <= top:
+            return None
+        x, y = point
+        return left <= x <= right and top <= y <= bottom
+
     def _handle_click_event(
         self, event: UiEvent, now: float, from_helper: bool = False
     ) -> None:
@@ -1407,10 +1429,12 @@ class Recorder:
         matched: Step | None = None
         with self._step_lock:
             for index in range(len(self._pending_touch_steps) - 1, -1, -1):
-                step, moment = self._pending_touch_steps[index]
+                step, moment, point = self._pending_touch_steps[index]
                 if now - moment > 2.0:
                     continue
                 if step.action != action:
+                    continue
+                if self._click_matches_touch(element, point) is False:
                     continue
                 try:
                     del self._pending_touch_steps[index]
@@ -1445,12 +1469,20 @@ class Recorder:
         timer.daemon = True
         timer.start()
 
-    def _match_pending_click_to_touch(self, step: Step, action: str, now: float) -> None:
+    def _match_pending_click_to_touch(
+        self,
+        step: Step,
+        action: str,
+        now: float,
+        point: tuple[int, int] | None = None,
+    ) -> None:
         matched: UiElement | None = None
         with self._step_lock:
             for index, entry in enumerate(list(self._pending_click_events)):
                 event_action, element, moment = entry[0], entry[1], entry[2]
                 if event_action != action or now - moment > 2.0:
+                    continue
+                if self._click_matches_touch(element, point) is False:
                     continue
                 try:
                     del self._pending_click_events[index]

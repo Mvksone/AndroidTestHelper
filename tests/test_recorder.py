@@ -8,6 +8,7 @@ import time
 import unittest
 from pathlib import Path
 
+from android_test_helper.event_parser import Gesture
 from android_test_helper.models import DisplayInfo, Step, TouchConfig, UiElement
 from android_test_helper.recorder import Recorder
 from android_test_helper.report import humanize_step
@@ -150,6 +151,26 @@ BUTTON_XML = hierarchy_xml(
     'class="android.widget.Button" package="com.example.app" clickable="true" '
     'focusable="true" focused="false" bounds="[100,1000][980,1400]" />'
 )
+
+TWO_BUTTONS_XML = hierarchy_xml(
+    '<node index="1" text="Первая" resource-id="com.example.app:id/first" '
+    'class="android.widget.Button" package="com.example.app" clickable="true" '
+    'focusable="true" bounds="[100,1000][500,1400]" />'
+    '<node index="2" text="Вторая" resource-id="com.example.app:id/second" '
+    'class="android.widget.Button" package="com.example.app" clickable="true" '
+    'focusable="true" bounds="[600,1000][1000,1400]" />'
+)
+
+
+def button_click(text: str, bounds: tuple[int, int, int, int]) -> UiEvent:
+    return UiEvent(
+        event_type=TYPE_VIEW_CLICKED,
+        package="com.example.app",
+        class_name="android.widget.Button",
+        text=text,
+        bounds=bounds,
+        clickable=True,
+    )
 
 
 def field_xml(text: str) -> str:
@@ -1771,6 +1792,89 @@ class RecorderTests(unittest.TestCase):
                 time.sleep(0.3)
                 self.assertEqual(recorder.step_count(), 1)
                 self.assertIn("кнопка «Войти»", recorder.snapshot_steps()[0].description)
+            finally:
+                recorder.close()
+
+    def test_helper_click_matches_pending_touch_by_bounds(self) -> None:
+        first_click = button_click("Первая", (100, 1000, 500, 1400))
+        second_click = button_click("Вторая", (600, 1000, 1000, 1400))
+        with tempfile.TemporaryDirectory(prefix="ath_rec_") as tmp:
+            recorder = Recorder(
+                FakeAdb(lines=[]),
+                "emulator-5554",
+                DISPLAY,
+                TOUCH,
+                screenshot_delay=0.01,
+                temp_root=tmp,
+                package="com.example.app",
+            )
+            try:
+                recorder._helper_active = True
+                recorder._store_snapshot(UiSnapshot.from_xml(TWO_BUTTONS_XML))
+                recorder._append_gesture(
+                    Gesture("tap", "Тап: (300, 1200)", start=(300, 1200))
+                )
+                self.assertIn("Первая", recorder.snapshot_steps()[0].description)
+
+                recorder._handle_click_event(
+                    second_click, time.monotonic(), from_helper=True
+                )
+                steps = recorder.snapshot_steps()
+                self.assertEqual(len(steps), 1)
+                self.assertIn("Первая", steps[0].description)
+                self.assertNotIn("Вторая", steps[0].description)
+                with recorder._step_lock:
+                    self.assertEqual(len(recorder._pending_touch_steps), 1)
+                    self.assertEqual(len(recorder._pending_click_events), 1)
+
+                recorder._handle_click_event(
+                    first_click, time.monotonic(), from_helper=True
+                )
+                steps = recorder.snapshot_steps()
+                self.assertEqual(len(steps), 1)
+                self.assertIn("Первая", steps[0].description)
+                self.assertNotIn("Вторая", steps[0].description)
+                with recorder._step_lock:
+                    self.assertEqual(len(recorder._pending_touch_steps), 0)
+                    self.assertEqual(len(recorder._pending_click_events), 1)
+            finally:
+                recorder.close()
+
+    def test_touch_matches_pending_click_by_bounds(self) -> None:
+        second_click = button_click("Вторая", (600, 1000, 1000, 1400))
+        with tempfile.TemporaryDirectory(prefix="ath_rec_") as tmp:
+            recorder = Recorder(
+                FakeAdb(lines=[]),
+                "emulator-5554",
+                DISPLAY,
+                TOUCH,
+                screenshot_delay=0.01,
+                temp_root=tmp,
+                package="com.example.app",
+            )
+            try:
+                recorder._helper_active = True
+                recorder._store_snapshot(UiSnapshot.from_xml(TWO_BUTTONS_XML))
+                recorder._handle_click_event(
+                    second_click, time.monotonic(), from_helper=True
+                )
+                with recorder._step_lock:
+                    self.assertEqual(len(recorder._pending_click_events), 1)
+
+                recorder._append_gesture(
+                    Gesture("tap", "Тап: (300, 1200)", start=(300, 1200))
+                )
+                steps = recorder.snapshot_steps()
+                self.assertEqual(len(steps), 1)
+                self.assertIn("Первая", steps[0].description)
+                self.assertNotIn("Вторая", steps[0].description)
+                with recorder._step_lock:
+                    self.assertEqual(len(recorder._pending_click_events), 1)
+
+                recorder._flush_pending_click_events(time.monotonic() + 1.0)
+                steps = recorder.snapshot_steps()
+                self.assertEqual([step.action for step in steps], ["tap", "tap"])
+                self.assertIn("Вторая", steps[1].description)
             finally:
                 recorder.close()
 
