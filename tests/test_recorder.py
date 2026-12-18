@@ -2025,6 +2025,15 @@ class RecorderTests(unittest.TestCase):
                 recorder.close()
 
     def test_logcat_back_key_records_step_and_dedupes_getevent(self) -> None:
+        scroll_event = UiEvent(
+            event_type=TYPE_VIEW_SCROLLED,
+            package="com.example.app",
+            class_name="androidx.recyclerview.widget.RecyclerView",
+            resource_id="com.example.app:id/list",
+            bounds=(0, 200, 500, 1200),
+            scrollable=True,
+            scroll_container="com.example.app:id/list",
+        )
         with tempfile.TemporaryDirectory(prefix="ath_rec_") as tmp:
             adb = HelperLogcatUiFakeAdb(
                 BUTTON_XML,
@@ -2048,6 +2057,9 @@ class RecorderTests(unittest.TestCase):
                 self.assertEqual(len(steps), 1)
                 self.assertEqual(steps[0].action, "key")
                 self.assertEqual(humanize_step(steps[0]), "Нажал кнопку «Назад»")
+                adb.helper.on_event(scroll_event)
+                time.sleep(0.2)
+                self.assertEqual(recorder.step_count(), 1)
             finally:
                 recorder.close()
 

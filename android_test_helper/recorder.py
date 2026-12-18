@@ -233,6 +233,7 @@ class Recorder:
         self._last_scroll_step: Step | None = None
         self._last_scroll_step_time = 0.0
         self._last_scroll_container = ""
+        self._last_key_event_time = 0.0
         self._touch_lock = threading.Lock()
         self._touch_active = False
         self._touch_dragging = False
@@ -413,6 +414,7 @@ class Recorder:
         self._last_scroll_step = None
         self._last_scroll_step_time = 0.0
         self._last_scroll_container = ""
+        self._last_key_event_time = 0.0
         with self._touch_lock:
             self._touch_active = False
             self._touch_dragging = False
@@ -704,6 +706,8 @@ class Recorder:
                 self._recent_key_steps.append(
                     (key_label, gesture.event_time or 0.0, action_time)
                 )
+            if gesture.action == "key":
+                self._last_key_event_time = action_time
         self._queue.put((step, self._screenshot_delay))
         self._apply_pending_event_result(step)
         if self._semantic_events_active() and gesture.action in ("tap", "long_press"):
@@ -1592,9 +1596,12 @@ class Recorder:
         return bool(step_container) and step_container == scroll_key
 
     def _handle_scroll_event(self, event: UiEvent, now: float) -> None:
-        if self._touch_log_seen and not self._is_touch_dragging(now):
+        if not self._is_touch_dragging(now):
             # Layout/фокус списка после перехода — не действие пользователя.
-            return
+            if self._touch_log_seen:
+                return
+            if now - self._last_key_event_time <= 0.9:
+                return
         self._last_scroll_time = now
         element = event.to_element()
         scroll_key = event.scroll_container or element.resource_id or ""
