@@ -7,6 +7,7 @@ import threading
 import time
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 from android_test_helper.event_parser import Gesture
 from android_test_helper.models import DisplayInfo, Step, TouchConfig, UiElement
@@ -857,6 +858,40 @@ class RecorderTests(unittest.TestCase):
                 text = recorder.logcat_path.read_text(encoding="utf-8")
                 self.assertIn("logcat from start", text)
                 self.assertEqual(len(adb.logcat_procs), 1)
+            finally:
+                recorder.close()
+
+    def test_logcat_buffer_is_flushed_on_stop(self) -> None:
+        line = motion_line("ACTION_DOWN", 100, 500, 1000)
+        with tempfile.TemporaryDirectory(prefix="ath_rec_") as tmp:
+            adb = LogcatFakeAdb(BUTTON_XML, [line])
+            recorder = Recorder(
+                adb,
+                "emulator-5554",
+                DISPLAY,
+                TOUCH,
+                screenshot_delay=0.01,
+                temp_root=tmp,
+                package="com.example.app",
+                ui_poll_interval=0.03,
+            )
+            try:
+                with patch(
+                    "android_test_helper.recorder._LOGCAT_FLUSH_INTERVAL", 60.0
+                ):
+                    recorder.start()
+                    self.assertTrue(wait_until(lambda: recorder._touch_log_seen))
+                    self.assertIsNotNone(recorder.logcat_path)
+                    self.assertNotIn(
+                        "ACTION_DOWN",
+                        recorder.logcat_path.read_text(encoding="utf-8"),
+                    )
+                    recorder.stop()
+                self.assertIsNotNone(recorder.logcat_path)
+                self.assertIn(
+                    "ACTION_DOWN",
+                    recorder.logcat_path.read_text(encoding="utf-8"),
+                )
             finally:
                 recorder.close()
 

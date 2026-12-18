@@ -120,6 +120,10 @@ _MESSAGE_MARKERS = (
 # Классы окон, которые считаем диалогом/модальным окном, а не экраном.
 _DIALOG_CLASS_MARKERS = ("dialog", "popup", "sheet", "menu")
 
+# Пакетная запись logcat: сбрасываем буфер на диск по порогу строк или времени.
+_LOGCAT_FLUSH_LINES = 50
+_LOGCAT_FLUSH_INTERVAL = 0.5
+
 
 class Recorder:
     """Записывает шаги и складывает скриншоты во временную папку сессии."""
@@ -269,6 +273,8 @@ class Recorder:
         self._logcat_file = None
         self._logcat_started = False
         self._logcat_lock = threading.Lock()
+        self._logcat_flusher: threading.Thread | None = None
+        self._logcat_flush_stop = threading.Event()
 
     @staticmethod
     def _find_ui_dumper(client):
@@ -772,15 +778,40 @@ class Recorder:
             self._logcat_proc = proc
             self._logcat_file = log_file
             self._logcat_started = True
+            flush_stop = threading.Event()
+            self._logcat_flush_stop = flush_stop
+            self._logcat_flusher = threading.Thread(
+                target=self._logcat_flush_loop,
+                args=(log_file, flush_stop),
+                name="ath-logcat-flusher",
+                daemon=True,
+            )
+            self._logcat_flusher.start()
             self._logcat_thread = threading.Thread(
                 target=self._logcat_loop,
-                args=(stream, log_file),
+                args=(stream, log_file, flush_stop),
                 name="ath-logcat-reader",
                 daemon=True,
             )
             self._logcat_thread.start()
 
-    def _logcat_loop(self, stream, log_file) -> None:
+    def _logcat_flush_loop(
+        self, log_file, stop: threading.Event
+    ) -> None:
+        while not stop.wait(_LOGCAT_FLUSH_INTERVAL):
+            try:
+                with self._logcat_lock:
+                    log_file.flush()
+            except Exception:
+                return
+
+    def _logcat_loop(
+        self,
+        stream,
+        log_file,
+        flush_stop: threading.Event | None = None,
+    ) -> None:
+        lines_since_flush = 0
         try:
             if stream is None:
                 return
@@ -789,8 +820,12 @@ class Recorder:
                     break
                 if isinstance(line, bytes):
                     line = line.decode("utf-8", errors="replace")
-                log_file.write(line if line.endswith("\n") else line + "\n")
-                log_file.flush()
+                with self._logcat_lock:
+                    log_file.write(line if line.endswith("\n") else line + "\n")
+                    lines_since_flush += 1
+                    if lines_since_flush >= _LOGCAT_FLUSH_LINES:
+                        log_file.flush()
+                        lines_since_flush = 0
                 touch = parse_touch_motion(line)
                 if touch is not None:
                     self._handle_touch_motion(touch)
@@ -812,9 +847,12 @@ class Recorder:
             pass
         finally:
             try:
-                log_file.flush()
+                with self._logcat_lock:
+                    log_file.flush()
             except Exception:
                 pass
+            if flush_stop is not None:
+                flush_stop.set()
 
     def _handle_touch_motion(self, touch) -> None:
         """Отследить перетаскивание по строкам MotionEvent из logcat."""
@@ -885,6 +923,8 @@ class Recorder:
             proc = self._logcat_proc
             thread = self._logcat_thread
             log_file = self._logcat_file
+            flusher = self._logcat_flusher
+            flush_stop = self._logcat_flush_stop
         if proc is not None and proc.poll() is None:
             try:
                 proc.terminate()
@@ -899,6 +939,13 @@ class Recorder:
                 pass
         if thread is not None and thread is not threading.current_thread() and thread.is_alive():
             thread.join(timeout=1.0)
+        flush_stop.set()
+        if (
+            flusher is not None
+            and flusher is not threading.current_thread()
+            and flusher.is_alive()
+        ):
+            flusher.join(timeout=1.5)
         if log_file is not None:
             try:
                 log_file.close()
@@ -908,6 +955,7 @@ class Recorder:
             self._logcat_proc = None
             self._logcat_thread = None
             self._logcat_file = None
+            self._logcat_flusher = None
 
     def _schedule_context_transition(self, event) -> None:
         current = self._tracker.context()
