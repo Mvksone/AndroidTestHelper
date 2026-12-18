@@ -160,6 +160,16 @@ def field_xml(text: str) -> str:
     )
 
 
+def motion_line(action: str, x: float, y: float) -> str:
+    return (
+        "12-18 13:50:49.000  6918  6918 I LoadTaskActivity: "
+        "Событие касания экрана MotionEvent { "
+        f"action={action}, actionButton=0, id[0]=0, "
+        f"x[0]={x}, y[0]={y}, toolType[0]=TOOL_TYPE_FINGER, "
+        "pointerCount=1 }"
+    )
+
+
 def screen_xml(title: str) -> str:
     return hierarchy_xml(
         '<node index="1" text="' + title + '" resource-id="com.example.app:id/title" '
@@ -287,6 +297,15 @@ class HelperUiFakeAdb(UiFakeAdb):
 
     def create_helper_client(self, serial: str):
         return self.helper
+
+
+class HelperLogcatUiFakeAdb(HelperUiFakeAdb):
+    def __init__(self, ui_xml: str, logcat_lines: list[str], **kwargs) -> None:
+        super().__init__(ui_xml, **kwargs)
+        self.logcat_lines = logcat_lines
+
+    def start_logcat(self, serial: str):
+        return FakeProc(self.logcat_lines)
 
 
 def wait_until(predicate, timeout: float = 3.0) -> bool:
@@ -1908,6 +1927,89 @@ class RecorderTests(unittest.TestCase):
                     [step.action for step in steps],
                     ["swipe", "ui_change"],
                 )
+            finally:
+                recorder.close()
+
+    def test_drag_gesture_suppresses_helper_clicks(self) -> None:
+        click_event = UiEvent(
+            event_type=TYPE_VIEW_CLICKED,
+            package="com.example.app",
+            class_name="android.view.ViewGroup",
+            content_desc="Перемещение",
+            bounds=(10, 100, 240, 200),
+            clickable=True,
+            scroll_container="com.example.app:id/list",
+        )
+        with tempfile.TemporaryDirectory(prefix="ath_rec_") as tmp:
+            adb = HelperLogcatUiFakeAdb(
+                BUTTON_XML,
+                [
+                    motion_line("ACTION_DOWN", 100, 500),
+                    motion_line("ACTION_MOVE", 100, 400),
+                ],
+                lines=[],
+            )
+            recorder = Recorder(
+                adb,
+                "emulator-5554",
+                DISPLAY,
+                TOUCH,
+                screenshot_delay=0.01,
+                temp_root=tmp,
+                package="com.example.app",
+            )
+            try:
+                recorder.start()
+                self.assertTrue(
+                    wait_until(lambda: recorder._is_touch_dragging(time.monotonic()))
+                )
+                adb.helper.on_event(click_event)
+                time.sleep(0.4)
+                self.assertEqual(recorder.snapshot_steps(), [])
+            finally:
+                recorder.close()
+
+    def test_new_touch_after_drag_keeps_helper_click(self) -> None:
+        click_event = UiEvent(
+            event_type=TYPE_VIEW_CLICKED,
+            package="com.example.app",
+            class_name="android.view.ViewGroup",
+            content_desc="Контроль",
+            bounds=(10, 100, 240, 200),
+            clickable=True,
+            scroll_container="com.example.app:id/list",
+        )
+        with tempfile.TemporaryDirectory(prefix="ath_rec_") as tmp:
+            adb = HelperLogcatUiFakeAdb(
+                BUTTON_XML,
+                [
+                    motion_line("ACTION_DOWN", 100, 500),
+                    motion_line("ACTION_MOVE", 100, 400),
+                    motion_line("ACTION_UP", 100, 400),
+                    motion_line("ACTION_DOWN", 100, 300),
+                ],
+                lines=[],
+            )
+            recorder = Recorder(
+                adb,
+                "emulator-5554",
+                DISPLAY,
+                TOUCH,
+                screenshot_delay=0.01,
+                temp_root=tmp,
+                package="com.example.app",
+            )
+            try:
+                recorder.start()
+                self.assertTrue(
+                    wait_until(
+                        lambda: recorder._touch_active
+                        and not recorder._is_touch_dragging(time.monotonic())
+                    )
+                )
+                adb.helper.on_event(click_event)
+                self.assertTrue(wait_until(lambda: recorder.step_count() == 1))
+                self.assertEqual(recorder.snapshot_steps()[0].action, "tap")
             finally:
                 recorder.close()
 

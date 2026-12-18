@@ -18,6 +18,7 @@ from android_test_helper.screen_context import (
     fragment_short,
     parse_activity_from_dumpsys,
     parse_logcat_line,
+    parse_touch_motion,
     step_group_label,
 )
 from android_test_helper.ui_hierarchy import UiSnapshot
@@ -319,6 +320,20 @@ class ChangeDetectionTests(unittest.TestCase):
         self.assertEqual(
             detect_form_change(pre, post), "появилось поле «Код из SMS»"
         )
+
+    def test_touch_motion_is_parsed_from_logcat(self) -> None:
+        touch = parse_touch_motion(
+            "12-18 13:50:49.475  6918  6918 I LoadTaskActivity: "
+            "Событие касания экрана MotionEvent { action=ACTION_MOVE, "
+            "actionButton=0, id[0]=0, x[0]=245.25, y[0]=321.16, "
+            "toolType[0]=TOOL_TYPE_FINGER, pointerCount=1 }"
+        )
+        self.assertIsNotNone(touch)
+        assert touch is not None
+        self.assertEqual(touch.action, "ACTION_MOVE")
+        self.assertAlmostEqual(touch.x, 245.25)
+        self.assertAlmostEqual(touch.y, 321.16)
+        self.assertIsNone(parse_touch_motion("обычная строка лога"))
 
 
 if __name__ == "__main__":

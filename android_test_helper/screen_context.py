@@ -23,6 +23,10 @@ _THREADTIME_RE = re.compile(
 )
 _SHORT_RE = re.compile(r"^([VDIWEF])/([^:]+):\s?(.*)$")
 _FRAGMENT_RE = re.compile(r"\b([A-Z][A-Za-z0-9_$]*Fragment)\b")
+_TOUCH_EVENT_RE = re.compile(
+    r"MotionEvent\s*\{\s*action=(ACTION_[A-Z_]+).*?"
+    r"\bx\[0\]=(-?\d+(?:\.\d+)?),\s*y\[0\]=(-?\d+(?:\.\d+)?)"
+)
 
 _NOISY_TAG_PARTS = (
     "opengl",
@@ -68,6 +72,28 @@ class LogcatEvent:
     level: str = ""
     tag: str = ""
     message: str = ""
+
+
+@dataclass
+class TouchMotion:
+    """Строка MotionEvent из logcat (если приложение её пишет)."""
+
+    action: str
+    x: float
+    y: float
+
+
+def parse_touch_motion(line: str) -> TouchMotion | None:
+    """Выделить ACTION_* и координаты первого пальца из строки MotionEvent."""
+    match = _TOUCH_EVENT_RE.search(line or "")
+    if match is None:
+        return None
+    try:
+        x = float(match.group(2))
+        y = float(match.group(3))
+    except ValueError:
+        return None
+    return TouchMotion(action=match.group(1), x=x, y=y)
 
 
 def activity_short(activity: str) -> str:

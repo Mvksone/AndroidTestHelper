@@ -27,6 +27,7 @@ from .screen_context import (
     detect_form_change,
     fragment_short,
     parse_logcat_line,
+    parse_touch_motion,
 )
 from .ui_hierarchy import (
     UiSnapshot,
@@ -230,6 +231,11 @@ class Recorder:
         self._last_scroll_step: Step | None = None
         self._last_scroll_step_time = 0.0
         self._last_scroll_container = ""
+        self._touch_lock = threading.Lock()
+        self._touch_active = False
+        self._touch_dragging = False
+        self._touch_down: tuple[float, float] | None = None
+        self._touch_drag_recent_until = 0.0
         self._events_field: UiElement | None = None
         self._events_field_key = ""
         self._events_field_seq = 0
@@ -384,6 +390,11 @@ class Recorder:
         self._last_scroll_step = None
         self._last_scroll_step_time = 0.0
         self._last_scroll_container = ""
+        with self._touch_lock:
+            self._touch_active = False
+            self._touch_dragging = False
+            self._touch_down = None
+            self._touch_drag_recent_until = 0.0
         self._events_field = None
         self._events_field_key = ""
         self._events_field_seq = 0
@@ -725,6 +736,9 @@ class Recorder:
                     line = line.decode("utf-8", errors="replace")
                 log_file.write(line if line.endswith("\n") else line + "\n")
                 log_file.flush()
+                touch = parse_touch_motion(line)
+                if touch is not None:
+                    self._handle_touch_motion(touch)
                 event = parse_logcat_line(line, self._package)
                 if event.activity or event.fragment:
                     self._schedule_context_transition(event)
@@ -735,6 +749,37 @@ class Recorder:
                 log_file.flush()
             except Exception:
                 pass
+
+    def _handle_touch_motion(self, touch) -> None:
+        """Отследить перетаскивание по строкам MotionEvent из logcat."""
+        now = time.monotonic()
+        with self._touch_lock:
+            if touch.action == "ACTION_DOWN":
+                self._touch_active = True
+                self._touch_dragging = False
+                self._touch_down = (touch.x, touch.y)
+                self._touch_drag_recent_until = 0.0
+                return
+            if touch.action == "ACTION_MOVE":
+                if self._touch_down is not None:
+                    dx = touch.x - self._touch_down[0]
+                    dy = touch.y - self._touch_down[1]
+                    if dx * dx + dy * dy >= 64.0:
+                        self._touch_dragging = True
+                else:
+                    self._touch_active = True
+                    self._touch_dragging = True
+                return
+            if touch.action in ("ACTION_UP", "ACTION_CANCEL"):
+                if self._touch_dragging:
+                    self._touch_drag_recent_until = now + 0.35
+                self._touch_active = False
+                self._touch_dragging = False
+                self._touch_down = None
+
+    def _is_touch_dragging(self, now: float) -> bool:
+        with self._touch_lock:
+            return self._touch_dragging or now < self._touch_drag_recent_until
 
     def _stop_logcat(self) -> None:
         with self._logcat_lock:
@@ -1353,6 +1398,8 @@ class Recorder:
             context,
             scroll_container,
         ) in pending:
+            if from_helper and self._is_touch_dragging(now):
+                continue
             if action == "long_press":
                 description = f"Долгое нажатие: {describe_element(element)}"
             else:
