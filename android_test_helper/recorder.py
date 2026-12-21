@@ -252,6 +252,12 @@ class Recorder:
         ] = deque(maxlen=50)
         self._helper_click_steps: deque[tuple[Step, str, float]] = deque(maxlen=50)
         self._helper_scroll_steps: deque[tuple[Step, float]] = deque(maxlen=20)
+        # Последний принятый клик: защита от дублей одного касания, когда
+        # accessibility присылает клик несколько раз (например, для вложенных
+        # элементов списка).
+        self._last_click_signature: tuple[
+            str, UiElement, float, int, int
+        ] | None = None
         self._last_scroll_time = 0.0
         self._last_scroll_step: Step | None = None
         self._last_scroll_step_time = 0.0
@@ -264,6 +270,7 @@ class Recorder:
         self._touch_drag_recent_until = 0.0
         self._touch_log_seen = False
         self._touch_down_event_time = 0
+        self._touch_seq = 0
         self._recent_touches: deque[tuple[int, int, bool, float, float, float, float]] = (
             deque(maxlen=20)
         )
@@ -463,6 +470,7 @@ class Recorder:
         self._pending_click_events.clear()
         self._helper_click_steps.clear()
         self._helper_scroll_steps.clear()
+        self._last_click_signature = None
         self._last_scroll_time = 0.0
         self._last_scroll_step = None
         self._last_scroll_step_time = 0.0
@@ -475,6 +483,7 @@ class Recorder:
             self._touch_drag_recent_until = 0.0
             self._touch_log_seen = False
             self._touch_down_event_time = 0
+            self._touch_seq = 0
             self._recent_touches.clear()
         self._recent_key_steps.clear()
         self._events_field = None
@@ -661,6 +670,32 @@ class Recorder:
         with self._step_lock:
             step.screenshot_path = screenshot_path
         return replace(step), None
+
+    def edit_step(self, step_index: int, description: str) -> Step:
+        """Изменить пользовательское описание шага по индексу."""
+        if self._closed:
+            raise RuntimeError("Сессия записи уже закрыта.")
+        text = (description or "").strip()
+        if not text:
+            raise ValueError("Описание шага не может быть пустым.")
+        with self._step_lock:
+            if step_index < 0 or step_index >= len(self._steps):
+                raise IndexError("Шаг не найден.")
+            step = self._steps[step_index]
+            step.custom_description = text
+            if step.action == "manual":
+                step.description = text
+            return replace(step)
+
+    def delete_step(self, step_index: int) -> Step:
+        """Удалить шаг по индексу."""
+        if self._closed:
+            raise RuntimeError("Сессия записи уже закрыта.")
+        with self._step_lock:
+            if step_index < 0 or step_index >= len(self._steps):
+                raise IndexError("Шаг не найден.")
+            step = self._steps.pop(step_index)
+        return replace(step)
 
     def _append_gesture(self, gesture: Gesture) -> None:
         if gesture.action == "input":
@@ -905,6 +940,7 @@ class Recorder:
         with self._touch_lock:
             self._touch_log_seen = True
             if touch.action == "ACTION_DOWN":
+                self._touch_seq += 1
                 self._touch_active = True
                 self._touch_dragging = False
                 self._touch_down = (touch.x, touch.y)
@@ -1498,6 +1534,96 @@ class Recorder:
         x, y = point
         return left <= x <= right and top <= y <= bottom
 
+    def _touch_sequence(self) -> int:
+        with self._touch_lock:
+            return self._touch_seq
+
+    @staticmethod
+    def _bounds_overlap(first: UiElement, second: UiElement) -> bool:
+        return (
+            min(first.right, second.right) > max(first.left, second.left)
+            and min(first.bottom, second.bottom) > max(first.top, second.top)
+        )
+
+    @classmethod
+    def _same_click_target(
+        cls, first: UiElement | None, second: UiElement | None
+    ) -> bool:
+        """Относятся ли два элемента к одному видимому элементу списка/формы."""
+        if first is None or second is None:
+            return False
+        if element_key(first) == element_key(second):
+            return True
+        label_first = " ".join((first.label or "").split()).lower()
+        label_second = " ".join((second.label or "").split()).lower()
+        if not label_first or label_first != label_second:
+            return False
+        if (
+            first.width <= 0
+            or first.height <= 0
+            or second.width <= 0
+            or second.height <= 0
+        ):
+            return (
+                first.class_name == second.class_name
+                and first.package == second.package
+            )
+        return cls._bounds_overlap(first, second)
+
+    def _remember_click_locked(
+        self,
+        action: str,
+        element: UiElement,
+        moment: float,
+        event_time: int,
+    ) -> None:
+        self._last_click_signature = (
+            action,
+            replace(element),
+            moment,
+            int(event_time or 0),
+            self._touch_sequence(),
+        )
+
+    def _is_duplicate_click_locked(
+        self,
+        action: str,
+        element: UiElement,
+        now: float,
+        event_time: int,
+    ) -> bool:
+        last = self._last_click_signature
+        if last is None:
+            return False
+        (
+            last_action,
+            last_element,
+            last_moment,
+            last_event_time,
+            last_touch_seq,
+        ) = last
+        if last_action != action or not self._same_click_target(
+            last_element, element
+        ):
+            return False
+        current_seq = self._touch_sequence()
+        if current_seq and last_touch_seq:
+            return current_seq == last_touch_seq
+        if event_time and last_event_time:
+            return abs(int(event_time) - last_event_time) <= 300
+        return now - last_moment <= 0.35
+
+    @staticmethod
+    def _pending_clicks_close(
+        first_moment: float,
+        first_event_time: int,
+        now: float,
+        second_event_time: int,
+    ) -> bool:
+        if first_event_time and second_event_time:
+            return abs(int(first_event_time) - int(second_event_time)) <= 300
+        return now - first_moment <= 0.35
+
     def _handle_click_event(
         self, event: UiEvent, now: float, from_helper: bool = False
     ) -> None:
@@ -1505,6 +1631,11 @@ class Recorder:
         element = event.to_element()
         if not element.label and not element.class_name:
             return
+        with self._step_lock:
+            if self._is_duplicate_click_locked(
+                action, element, now, event.event_time
+            ):
+                return
         if element.is_editable:
             if self._events_mode_text and not element.mode_text:
                 element.mode_text = self._events_mode_text
@@ -1530,8 +1661,9 @@ class Recorder:
                 if step.action != action:
                     continue
                 if self._click_matches_touch(element, point) is False:
-                    self._count("click_touch_geometry_mismatch")
-                    continue
+                    if not self._same_click_target(element, step.element):
+                        self._count("click_touch_geometry_mismatch")
+                        continue
                 try:
                     del self._pending_touch_steps[index]
                 except IndexError:
@@ -1539,6 +1671,15 @@ class Recorder:
                 matched = step
                 break
             if matched is None:
+                for entry in self._pending_click_events:
+                    if (
+                        entry[0] == action
+                        and self._same_click_target(entry[1], element)
+                        and self._pending_clicks_close(
+                            entry[2], entry[8], now, event.event_time
+                        )
+                    ):
+                        return
                 snapshot, _ = self._latest_snapshot()
                 context = self._tracker.context()
                 delay = 0.25 if from_helper else 0.8
@@ -1557,6 +1698,10 @@ class Recorder:
                 )
         if matched is not None:
             self._enrich_touch_step(matched, action, element)
+            with self._step_lock:
+                self._remember_click_locked(
+                    action, element, now, event.event_time
+                )
             return
         delay = 0.25 if from_helper else 0.8
         timer = threading.Timer(
@@ -1573,22 +1718,29 @@ class Recorder:
         point: tuple[int, int] | None = None,
     ) -> None:
         matched: UiElement | None = None
+        matched_event_time = 0
         with self._step_lock:
             for index, entry in enumerate(list(self._pending_click_events)):
                 event_action, element, moment = entry[0], entry[1], entry[2]
                 if event_action != action or now - moment > 2.0:
                     continue
                 if self._click_matches_touch(element, point) is False:
-                    self._count("click_touch_geometry_mismatch")
-                    continue
+                    if not self._same_click_target(element, step.element):
+                        self._count("click_touch_geometry_mismatch")
+                        continue
                 try:
                     del self._pending_click_events[index]
                 except IndexError:
                     pass
                 matched = element
+                matched_event_time = entry[8]
                 break
         if matched is not None:
             self._enrich_touch_step(step, action, matched)
+            with self._step_lock:
+                self._remember_click_locked(
+                    action, matched, now, matched_event_time
+                )
 
     def _flush_pending_click_events(self, now: float) -> None:
         if self._stop_event.is_set():
@@ -1648,6 +1800,9 @@ class Recorder:
                 self._steps.append(step)
                 self._action_events.append((id(step), moment))
                 self._step_pre[id(step)] = (snapshot, context, moment)
+                self._remember_click_locked(
+                    action, element, moment, event_time
+                )
                 if from_helper:
                     self._helper_click_steps.append((step, action, moment))
             self._queue.put((step, self._screenshot_delay))
@@ -2056,6 +2211,10 @@ class Recorder:
                 return
             self._event_known_texts[key] = event.text
             self._ime_buffer = event.text
+            if not event.text:
+                # Очистка поля приложением (например, после отправки значения)
+                # не является действием пользователя и не должна создавать шаг.
+                return
             last = self._steps[-1] if self._steps else None
             if (
                 last is not None
@@ -2491,6 +2650,10 @@ class Recorder:
         self._queue.put((step, self._screenshot_delay))
 
     def _record_input_locked(self, text: str, element: UiElement | None, field_key: str) -> Step | None:
+        if not text:
+            # Пустое значение — это очистка поля, обычно программная. Шаг
+            # «Очистил поле» не записываем и не затираем введённое значение.
+            return None
         last = self._steps[-1] if self._steps else None
         if (
             last is not None

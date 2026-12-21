@@ -403,6 +403,24 @@ class RecorderTests(unittest.TestCase):
                 self.assertTrue(step.screenshot_path)
                 self.assertTrue(Path(step.screenshot_path).is_file())
                 self.assertEqual(Path(step.screenshot_path).read_bytes(), PNG)
+
+                edited = recorder.edit_step(1, "  Исправленный ручной шаг  ")
+                self.assertEqual(edited.description, "Исправленный ручной шаг")
+                self.assertEqual(edited.custom_description, "Исправленный ручной шаг")
+                self.assertEqual(
+                    recorder.snapshot_steps()[1].description,
+                    "Исправленный ручной шаг",
+                )
+                with self.assertRaises(ValueError):
+                    recorder.edit_step(1, "   ")
+                with self.assertRaises(IndexError):
+                    recorder.edit_step(99, "Нет такого шага")
+
+                deleted = recorder.delete_step(1)
+                self.assertEqual(deleted.description, "Исправленный ручной шаг")
+                self.assertEqual(recorder.step_count(), 2)
+                with self.assertRaises(IndexError):
+                    recorder.delete_step(99)
             finally:
                 recorder.close()
 
@@ -1140,6 +1158,90 @@ class RecorderTests(unittest.TestCase):
             finally:
                 recorder.close()
 
+    def test_programmatic_field_clear_is_not_recorded_as_step(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="ath_rec_") as tmp:
+            adb = UiFakeAdb(field_xml(""))
+            recorder = Recorder(
+                adb,
+                "emulator-5554",
+                DISPLAY,
+                TOUCH,
+                screenshot_delay=0.01,
+                temp_root=tmp,
+                package="com.example.app",
+                ui_poll_interval=0.03,
+            )
+            try:
+                recorder.start()
+                self.assertTrue(wait_until(lambda: recorder._inputs_initialized))
+                adb.ui_xml = field_xml("EU")
+                self.assertTrue(
+                    wait_until(
+                        lambda: any(
+                            step.action == "input" and step.input_text == "EU"
+                            for step in recorder.snapshot_steps()
+                        )
+                    )
+                )
+                adb.ui_xml = field_xml("")
+                time.sleep(0.15)
+                steps = recorder.snapshot_steps()
+                inputs = [step for step in steps if step.action == "input"]
+                self.assertEqual(len(inputs), 1)
+                self.assertEqual(inputs[0].input_text, "EU")
+                self.assertFalse(
+                    any("Очистил" in humanize_step(step) for step in steps)
+                )
+            finally:
+                recorder.close()
+
+    def test_events_mode_ignores_programmatic_field_clear(self) -> None:
+        focus_event = (
+            "12-15 13:52:25.200 EventType: TYPE_VIEW_FOCUSED; EventTime: 2; "
+            "PackageName: com.example.app; [ ClassName: android.widget.EditText; "
+            "Text: []; ContentDescription: bottom panel; IsEnabled: true; "
+            "IsPassword: false; ]"
+        )
+        text_event = (
+            "12-15 13:52:25.300 EventType: TYPE_VIEW_TEXT_CHANGED; EventTime: 3; "
+            "PackageName: com.example.app; [ ClassName: android.widget.EditText; "
+            "Text: [EU]; ContentDescription: bottom panel; IsEnabled: true; "
+            "IsPassword: false; ]"
+        )
+        clear_event = (
+            "12-15 13:52:25.400 EventType: TYPE_VIEW_TEXT_CHANGED; EventTime: 4; "
+            "PackageName: com.example.app; [ ClassName: android.widget.EditText; "
+            "Text: []; ContentDescription: bottom panel; IsEnabled: true; "
+            "IsPassword: false; ]"
+        )
+        with tempfile.TemporaryDirectory(prefix="ath_rec_") as tmp:
+            recorder = Recorder(
+                FakeAdb(lines=[]),
+                "emulator-5554",
+                DISPLAY,
+                TOUCH,
+                screenshot_delay=0.01,
+                temp_root=tmp,
+                package="com.example.app",
+                ui_mode="events",
+            )
+            try:
+                for line in (focus_event, text_event, clear_event):
+                    recorder._handle_ui_event_line(line)
+                steps = recorder.snapshot_steps()
+                inputs = [step for step in steps if step.action == "input"]
+                self.assertEqual(len(inputs), 1)
+                self.assertEqual(inputs[0].input_text, "EU")
+                self.assertEqual(
+                    humanize_step(inputs[0]),
+                    "В поле «Нижняя панель» ввел значение «EU»",
+                )
+                self.assertFalse(
+                    any("Очистил" in humanize_step(step) for step in steps)
+                )
+            finally:
+                recorder.close()
+
     def test_field_hint_is_captured_from_pre_input_text(self) -> None:
         source = UiElement(
             package="com.example.app",
@@ -1863,6 +1965,137 @@ class RecorderTests(unittest.TestCase):
                 time.sleep(0.3)
                 self.assertEqual(recorder.step_count(), 1)
                 self.assertIn("кнопка «Войти»", recorder.snapshot_steps()[0].description)
+            finally:
+                recorder.close()
+
+    def test_duplicate_helper_clicks_for_list_item_are_merged(self) -> None:
+        row_click = UiEvent(
+            event_type=TYPE_VIEW_CLICKED,
+            package="com.example.app",
+            class_name="android.view.ViewGroup",
+            content_desc="Регламент",
+            bounds=(10, 300, 500, 400),
+            clickable=True,
+            event_time=7000,
+        )
+        child_click = UiEvent(
+            event_type=TYPE_VIEW_CLICKED,
+            package="com.example.app",
+            class_name="android.view.ViewGroup",
+            text="Регламент",
+            bounds=(20, 310, 300, 390),
+            clickable=True,
+            event_time=7001,
+        )
+        with tempfile.TemporaryDirectory(prefix="ath_rec_") as tmp:
+            recorder = Recorder(
+                FakeAdb(lines=[]),
+                "emulator-5554",
+                DISPLAY,
+                TOUCH,
+                screenshot_delay=0.01,
+                temp_root=tmp,
+                package="com.example.app",
+            )
+            try:
+                recorder._handle_click_event(
+                    row_click, time.monotonic(), from_helper=True
+                )
+                recorder._handle_click_event(
+                    child_click, time.monotonic(), from_helper=True
+                )
+                recorder._flush_pending_click_events(time.monotonic() + 1.0)
+                steps = recorder.snapshot_steps()
+                self.assertEqual(len(steps), 1)
+                self.assertEqual(humanize_step(steps[0]), "Нажал на «Регламент»")
+            finally:
+                recorder.close()
+
+    def test_duplicate_helper_click_after_matched_touch_is_ignored(self) -> None:
+        ui_xml = hierarchy_xml(
+            '<node index="1" text="" resource-id="" class="android.view.ViewGroup" '
+            'package="com.example.app" content-desc="Регламент" clickable="true" '
+            'bounds="[10,300][500,400]" />'
+        )
+        click = UiEvent(
+            event_type=TYPE_VIEW_CLICKED,
+            package="com.example.app",
+            class_name="android.view.ViewGroup",
+            content_desc="Регламент",
+            bounds=(10, 300, 500, 400),
+            clickable=True,
+            event_time=7000,
+        )
+        with tempfile.TemporaryDirectory(prefix="ath_rec_") as tmp:
+            recorder = Recorder(
+                FakeAdb(lines=[]),
+                "emulator-5554",
+                DISPLAY,
+                TOUCH,
+                screenshot_delay=0.01,
+                temp_root=tmp,
+                package="com.example.app",
+            )
+            try:
+                recorder._helper_active = True
+                recorder._store_snapshot(UiSnapshot.from_xml(ui_xml))
+                recorder._append_gesture(
+                    Gesture("tap", "Тап: (100, 350)", start=(100, 350))
+                )
+                recorder._handle_click_event(
+                    click, time.monotonic(), from_helper=True
+                )
+                recorder._handle_click_event(
+                    click, time.monotonic(), from_helper=True
+                )
+                recorder._flush_pending_click_events(time.monotonic() + 1.0)
+                steps = recorder.snapshot_steps()
+                self.assertEqual(len(steps), 1)
+                self.assertEqual(humanize_step(steps[0]), "Нажал на «Регламент»")
+            finally:
+                recorder.close()
+
+    def test_nested_list_item_click_matches_touch_outside_child_bounds(self) -> None:
+        ui_xml = hierarchy_xml(
+            '<node index="1" text="" resource-id="" class="android.view.ViewGroup" '
+            'package="com.example.app" content-desc="Регламент" clickable="true" '
+            'bounds="[10,300][500,400]" />'
+        )
+        child_click = UiEvent(
+            event_type=TYPE_VIEW_CLICKED,
+            package="com.example.app",
+            class_name="android.view.ViewGroup",
+            content_desc="Регламент",
+            bounds=(100, 310, 400, 390),
+            clickable=True,
+            event_time=7000,
+        )
+        with tempfile.TemporaryDirectory(prefix="ath_rec_") as tmp:
+            recorder = Recorder(
+                FakeAdb(lines=[]),
+                "emulator-5554",
+                DISPLAY,
+                TOUCH,
+                screenshot_delay=0.01,
+                temp_root=tmp,
+                package="com.example.app",
+            )
+            try:
+                recorder._helper_active = True
+                recorder._store_snapshot(UiSnapshot.from_xml(ui_xml))
+                recorder._append_gesture(
+                    Gesture("tap", "Тап: (50, 350)", start=(50, 350))
+                )
+                recorder._handle_click_event(
+                    child_click, time.monotonic(), from_helper=True
+                )
+                recorder._flush_pending_click_events(time.monotonic() + 1.0)
+                steps = recorder.snapshot_steps()
+                self.assertEqual(len(steps), 1)
+                self.assertEqual(humanize_step(steps[0]), "Нажал на «Регламент»")
+                self.assertEqual(
+                    recorder.diagnostics["click_touch_geometry_mismatch"], 0
+                )
             finally:
                 recorder.close()
 

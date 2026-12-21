@@ -123,15 +123,29 @@ class ComposeMetaTests(unittest.TestCase):
             title="  Не сохраняется вход  ",
             description="  Шаги: 1. Открыть...\n2. Нажать...  ",
             generated_at=moment,
+            expected_result="  Открылся главный экран  ",
+            actual_result="  Ошибка подключения  ",
+            platform_version=" 8.3.27.1859 ",
+            configuration=" Управление торговлей 11.5 ",
+            ib_type=" Клиент-серверная ",
+            login_password=" admin/admin ",
+            dt_path=" C:/DT ",
         )
         self.assertEqual(meta.title, "Не сохраняется вход")
         self.assertEqual(meta.description, "Шаги: 1. Открыть...\n2. Нажать...")
+        self.assertEqual(meta.expected_result, "Открылся главный экран")
+        self.assertEqual(meta.actual_result, "Ошибка подключения")
         self.assertEqual((meta.android_version, meta.api_level, meta.device_model), ("15", "35", "Pixel 7"))
         self.assertEqual((meta.package_name, meta.app_version_name, meta.app_version_code), ("com.example.app", "1.2.3", "45"))
         self.assertEqual((meta.branch, meta.commit, meta.commit_short), ("feature/login", "abcdef1234567890abcdef1234567890abcdef12", "abcdef1"))
         self.assertEqual(meta.device_serial, "emulator-5554")
         self.assertTrue(meta.working_tree_dirty)
         self.assertEqual(meta.generated_at, moment)
+        self.assertEqual(meta.platform_version, "8.3.27.1859")
+        self.assertEqual(meta.configuration, "Управление торговлей 11.5")
+        self.assertEqual(meta.ib_type, "Клиент-серверная")
+        self.assertEqual(meta.login_password, "admin/admin")
+        self.assertEqual(meta.dt_path, "C:/DT")
 
 
 if __name__ == "__main__":

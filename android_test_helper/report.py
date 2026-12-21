@@ -18,7 +18,7 @@ from .ui_hierarchy import (
     humanize_control_label,
     humanize_resource_name,
 )
-from .utils import format_datetime, format_time, safe_filename
+from .utils import format_time, safe_filename
 
 _IMAGE_SIGNATURES: tuple[tuple[bytes, str, str], ...] = (
     (b"\x89PNG\r\n\x1a\n", ".png", "image/png"),
@@ -30,6 +30,8 @@ _SUFFIX_TYPES = {
     ".jpeg": "image/jpeg",
     ".webp": "image/webp",
 }
+_CLIPBOARD_IMAGE_MAX_WIDTH = 520
+_CLIPBOARD_IMAGE_MAX_HEIGHT = 700
 
 
 @dataclass
@@ -41,6 +43,19 @@ class ExportResult:
     screenshot_count: int
     text: Path | None = None
     logcat: Path | None = None
+    screenshots: tuple["ReportScreenshot", ...] = ()
+
+
+@dataclass(frozen=True)
+class ReportScreenshot:
+    """Скриншот пользовательского шага, пригодный для отчёта."""
+
+    step_index: int
+    display_number: int
+    path: Path
+    data: bytes
+    extension: str
+    mime: str
 
 
 def _inline(text: str) -> str:
@@ -87,14 +102,6 @@ def _device_label(meta: ReportMeta) -> str:
     return model or serial or "не определён"
 
 
-def _dirty_label(dirty: bool | None) -> str:
-    if dirty is True:
-        return "есть незакоммиченные изменения"
-    if dirty is False:
-        return "изменений нет"
-    return "не определено"
-
-
 _KIND_ACCUSATIVE = {
     "кнопка": "кнопку",
     "вкладка": "вкладку",
@@ -128,8 +135,11 @@ def _human_element(element) -> str:
     return kind
 
 
-def _humanize_step_base(step: Step) -> str:
+def humanize_step_base(step: Step) -> str:
     """Описание шага в виде пользовательского действия для отчёта."""
+    custom = (getattr(step, "custom_description", "") or "").strip()
+    if custom:
+        return custom
     action = (step.action or "").strip().lower()
     element = step.element
 
@@ -185,7 +195,7 @@ def _humanize_step_base(step: Step) -> str:
 
 def humanize_step(step: Step) -> str:
     """Итоговое пользовательское описание шага с результатом действия."""
-    text = _humanize_step_base(step)
+    text = humanize_step_base(step)
     result = (getattr(step, "result", "") or "").strip()
     if result and text:
         return f"{text} → {result}"
@@ -206,6 +216,48 @@ def user_step_items(steps: Sequence[Step]) -> list[tuple[int, Step]]:
     ]
 
 
+def collect_report_screenshots(steps: Sequence[Step]) -> list[ReportScreenshot]:
+    """Собрать существующие скриншоты пользовательских шагов в порядке отчёта."""
+    screenshots: list[ReportScreenshot] = []
+    display_number = 0
+    for index, step in enumerate(steps):
+        if not is_user_step(step):
+            continue
+        display_number += 1
+        if not step.screenshot_path:
+            continue
+        source = Path(step.screenshot_path)
+        if not source.is_file():
+            continue
+        try:
+            data = source.read_bytes()
+        except OSError:
+            continue
+        if not data:
+            continue
+        info = _image_info(data, source.suffix)
+        if info is None:
+            continue
+        extension, mime = info
+        screenshots.append(
+            ReportScreenshot(
+                step_index=index,
+                display_number=display_number,
+                path=source,
+                data=data,
+                extension=extension,
+                mime=mime,
+            )
+        )
+    return screenshots
+
+
+def image_data_uri(screenshot: ReportScreenshot) -> str:
+    """Самодостаточный data URI для встраивания скриншота в HTML."""
+    encoded = base64.b64encode(screenshot.data).decode("ascii")
+    return f"data:{screenshot.mime};base64,{encoded}"
+
+
 def report_rows(meta: ReportMeta) -> list[tuple[str, str]]:
     """Строки шапки баг-репорта: сначала четыре обязательных поля."""
     return [
@@ -213,11 +265,13 @@ def report_rows(meta: ReportMeta) -> list[tuple[str, str]]:
         ("Версия приложения", _app_version_label(meta)),
         ("Ветка", (meta.branch or "").strip() or "не определён"),
         ("Коммит", _commit_label(meta)),
+        ("Версия платформы", (meta.platform_version or "").strip() or "—"),
+        ("Конфигурация", (meta.configuration or "").strip() or "—"),
+        ("Тип ИБ", (meta.ib_type or "").strip() or "—"),
+        ("Лог/пар", (meta.login_password or "").strip() or "—"),
+        ("Путь к ДТ", (meta.dt_path or "").strip() or "—"),
         ("Тестируемое приложение", (meta.package_name or "").strip() or "не указано"),
         ("Устройство", _device_label(meta)),
-        ("Git-репозиторий", (meta.repo_path or "").strip() or "—"),
-        ("Состояние рабочей копии", _dirty_label(meta.working_tree_dirty)),
-        ("Дата формирования", format_datetime(meta.generated_at)),
     ]
 
 
@@ -236,6 +290,12 @@ def build_markdown(
     lines: list[str] = [f"# {title}", ""]
     if meta.description.strip():
         lines.extend([meta.description.strip(), ""])
+    expected = (meta.expected_result or "").strip()
+    if expected:
+        lines.extend(["## Ожидаемый результат", "", expected, ""])
+    actual = (meta.actual_result or "").strip()
+    if actual:
+        lines.extend(["## Фактический результат", "", actual, ""])
 
     lines.extend(["## Шапка баг-репорта", "", "| Параметр | Значение |", "| --- | --- |"])
     for label, value in report_rows(meta):
@@ -272,6 +332,12 @@ def build_text(
     lines: list[str] = [title, "=" * max(len(title), 10), ""]
     if meta.description.strip():
         lines.extend([meta.description.strip(), ""])
+    expected = (meta.expected_result or "").strip()
+    if expected:
+        lines.extend(["ОЖИДАЕМЫЙ РЕЗУЛЬТАТ", "-" * 18, expected, ""])
+    actual = (meta.actual_result or "").strip()
+    if actual:
+        lines.extend(["ФАКТИЧЕСКИЙ РЕЗУЛЬТАТ", "-" * 20, actual, ""])
 
     lines.extend(["ШАПКА БАГ-РЕПОРТА", "-" * 18])
     for label, value in report_rows(meta):
@@ -294,6 +360,101 @@ def build_text(
         if link:
             lines.append(f"   Скриншот: {link}")
     return "\n".join(lines).rstrip() + "\n"
+
+
+def build_clipboard_html(
+    meta: ReportMeta,
+    steps: Sequence[Step],
+    screenshots: Sequence[ReportScreenshot] | None = None,
+) -> str:
+    """Минимальный HTML для буфера обмена: только текст, переносы и картинки.
+
+    Стили, таблицы и крупные заголовки не используются, чтобы при вставке в
+    Word/почту не появлялось лишнего форматирования. Для Word картинка берётся
+    из реального файла, а для остальных редакторов (браузер, 1С) — из data URI;
+    ветки разделены MSO-условными комментариями.
+    """
+    if screenshots is None:
+        screenshots = collect_report_screenshots(steps)
+    images = {screenshot.step_index: screenshot for screenshot in screenshots}
+    title = _inline(meta.title) or "Баг-репорт"
+    parts: list[str] = ["<html><body>"]
+
+    def line(value: str = "") -> None:
+        parts.append(_esc(value) + "<br>")
+
+    def multiline(value: str) -> None:
+        parts.append(_html_multiline(value) + "<br>")
+
+    line(title)
+    if meta.description.strip():
+        multiline(meta.description)
+        line()
+
+    for heading, value in (
+        ("ОЖИДАЕМЫЙ РЕЗУЛЬТАТ", meta.expected_result),
+        ("ФАКТИЧЕСКИЙ РЕЗУЛЬТАТ", meta.actual_result),
+    ):
+        text = (value or "").strip()
+        if not text:
+            continue
+        line(heading)
+        multiline(text)
+        line()
+
+    line("ШАПКА БАГ-РЕПОРТА")
+    for label, value in report_rows(meta):
+        line(f"{label}: {_inline(value)}")
+
+    line()
+    line("ШАГИ ВОСПРОИЗВЕДЕНИЯ")
+    items = user_step_items(steps)
+    if not items:
+        line("Шаги не записаны.")
+    current_group = ""
+    for number, (source_index, step) in enumerate(items, start=1):
+        group = step_group_label(step)
+        if group and group != current_group:
+            line(f"=== {group} ===")
+            current_group = group
+        elif not group:
+            current_group = ""
+        line(
+            f"{number}. [{format_time(step.timestamp)}] "
+            f"{_inline(humanize_step(step))}"
+        )
+        screenshot = images.get(source_index)
+        if screenshot is None:
+            continue
+        parts.append(_clipboard_image_html(screenshot, number) + "<br>")
+    parts.append("</body></html>")
+    return "\n".join(parts)
+
+
+def _clipboard_image_html(screenshot: ReportScreenshot, number: int) -> str:
+    local_src = _esc(screenshot.path.resolve().as_uri())
+    data_uri = _esc(image_data_uri(screenshot))
+    dimensions = _image_dimensions(screenshot.data, screenshot.extension.lower())
+    size = ""
+    if dimensions is not None:
+        width, height = dimensions
+        scale = min(
+            1.0,
+            _CLIPBOARD_IMAGE_MAX_WIDTH / width,
+            _CLIPBOARD_IMAGE_MAX_HEIGHT / height,
+        )
+        size = (
+            f' width="{max(1, round(width * scale))}"'
+            f' height="{max(1, round(height * scale))}"'
+        )
+    alt = f' alt="Скриншот шага {number}"'
+    # Word не умеет data URI в src, а web-редакторы (включая 1С) не должны
+    # зависеть от локального файла. MSO-условные комментарии понимает только
+    # Office: Word берёт картинку из файла, остальные приложения — из data URI.
+    return (
+        f'<!--[if !mso]><!--><img src="{data_uri}"{alt}{size}><!--<![endif]-->'
+        f'<!--[if mso]><img src="{local_src}"{alt}{size}><![endif]-->'
+    )
 
 
 _HTML_STYLE = """
@@ -418,7 +579,6 @@ def build_html(
     subtitle_parts: list[str] = []
     if meta.package_name:
         subtitle_parts.append(meta.package_name)
-    subtitle_parts.append(f"Сформировано: {format_datetime(meta.generated_at)}")
 
     cards_html = "\n".join(
         f'<div class="card"><div class="card-label">{_esc(label)}</div>'
@@ -434,6 +594,18 @@ def build_html(
         sections.append(
             '<section class="panel"><h2>Описание</h2>'
             f'<div class="description">{_html_multiline(meta.description)}</div></section>'
+        )
+    expected = (meta.expected_result or "").strip()
+    if expected:
+        sections.append(
+            '<section class="panel"><h2>Ожидаемый результат</h2>'
+            f'<div class="description">{_html_multiline(expected)}</div></section>'
+        )
+    actual = (meta.actual_result or "").strip()
+    if actual:
+        sections.append(
+            '<section class="panel"><h2>Фактический результат</h2>'
+            f'<div class="description">{_html_multiline(actual)}</div></section>'
         )
 
     items = user_step_items(steps)
@@ -505,6 +677,194 @@ def build_html(
 """
 
 
+def _rtf_escape(text: str) -> str:
+    """Экранировать строку для RTF, используя только ASCII-последовательности."""
+    result: list[str] = []
+    for char in str(text):
+        code = ord(char)
+        if char == "\\":
+            result.append("\\\\")
+        elif char == "{":
+            result.append("\\{")
+        elif char == "}":
+            result.append("\\}")
+        elif char == "\t":
+            result.append("\\tab ")
+        elif char == "\n":
+            result.append("\\line ")
+        elif char == "\r":
+            continue
+        elif 0x20 <= code <= 0x7E:
+            result.append(char)
+        elif code <= 0xFFFF:
+            signed = code if code < 0x8000 else code - 0x10000
+            result.append(f"\\u{signed}?")
+        else:
+            # Символы вне BMP представляем суррогатной парой UTF-16.
+            value = code - 0x10000
+            high = 0xD800 + (value >> 10)
+            low = 0xDC00 + (value & 0x3FF)
+            result.append(f"\\u{high - 0x10000}?\\u{low - 0x10000}?")
+    return "".join(result)
+
+
+def _rtf_multiline(text: str) -> str:
+    normalized = (text or "").strip().replace("\r\n", "\n").replace("\r", "\n")
+    return "\\line ".join(_rtf_escape(line) for line in normalized.split("\n"))
+
+
+def _png_dimensions(data: bytes) -> tuple[int, int] | None:
+    if (
+        len(data) < 24
+        or not data.startswith(b"\x89PNG\r\n\x1a\n")
+        or data[12:16] != b"IHDR"
+    ):
+        return None
+    width = int.from_bytes(data[16:20], "big")
+    height = int.from_bytes(data[20:24], "big")
+    if width <= 0 or height <= 0:
+        return None
+    return width, height
+
+
+def _jpeg_dimensions(data: bytes) -> tuple[int, int] | None:
+    if len(data) < 4 or not data.startswith(b"\xff\xd8"):
+        return None
+    position = 2
+    while position + 3 < len(data):
+        if data[position] != 0xFF:
+            position += 1
+            continue
+        while position < len(data) and data[position] == 0xFF:
+            position += 1
+        if position >= len(data):
+            break
+        marker = data[position]
+        position += 1
+        if marker in (0xD8, 0xD9) or 0xD0 <= marker <= 0xD7:
+            continue
+        if position + 2 > len(data):
+            break
+        length = int.from_bytes(data[position:position + 2], "big")
+        if length < 2:
+            break
+        if marker in (0xC0, 0xC1, 0xC2, 0xC3, 0xC5, 0xC6, 0xC7, 0xC9, 0xCA, 0xCB, 0xCD, 0xCE, 0xCF):
+            if position + 7 <= len(data):
+                height = int.from_bytes(data[position + 3:position + 5], "big")
+                width = int.from_bytes(data[position + 5:position + 7], "big")
+                if width > 0 and height > 0:
+                    return width, height
+            return None
+        position += length
+    return None
+
+
+def _image_dimensions(data: bytes, extension: str) -> tuple[int, int] | None:
+    if extension == ".png":
+        return _png_dimensions(data)
+    if extension in (".jpg", ".jpeg"):
+        return _jpeg_dimensions(data)
+    return None
+
+
+def _rtf_picture(screenshot: ReportScreenshot) -> str:
+    """Встроенная картинка RTF; WebP в RTF не поддерживается и пропускается."""
+    extension = screenshot.extension.lower()
+    if extension == ".png":
+        blip = "\\pngblip"
+    elif extension in (".jpg", ".jpeg"):
+        blip = "\\jpegblip"
+    else:
+        return ""
+
+    controls = [blip]
+    dimensions = _image_dimensions(screenshot.data, extension)
+    if dimensions is not None:
+        width, height = dimensions
+        controls.extend((f"\\picw{width}", f"\\pich{height}"))
+        scale = min(
+            1.0,
+            _CLIPBOARD_IMAGE_MAX_WIDTH / width,
+            _CLIPBOARD_IMAGE_MAX_HEIGHT / height,
+        )
+        goal_width = max(1, round(width * scale * 15))
+        goal_height = max(1, round(height * scale * 15))
+        controls.extend((f"\\picwgoal{goal_width}", f"\\pichgoal{goal_height}"))
+
+    hex_data = screenshot.data.hex()
+    wrapped = "\n".join(
+        hex_data[offset:offset + 120] for offset in range(0, len(hex_data), 120)
+    )
+    return "{\\pict" + "".join(controls) + "\n" + wrapped + "}"
+
+
+def build_rtf(
+    meta: ReportMeta,
+    steps: Sequence[Step],
+    screenshots: Sequence[ReportScreenshot] | None = None,
+) -> str:
+    """Простой RTF для буфера обмена: текст без стилей и встроенные скриншоты."""
+    if screenshots is None:
+        screenshots = collect_report_screenshots(steps)
+    images = {screenshot.step_index: screenshot for screenshot in screenshots}
+    title = _inline(meta.title) or "Баг-репорт"
+    parts: list[str] = [
+        "{\\rtf1\\ansi\\ansicpg1251\\deff0"
+        "{\\fonttbl{\\f0\\fnil\\fcharset204 Segoe UI;}}"
+        "\\viewkind4\\uc1\\pard\\lang1049\\f0\\fs20"
+    ]
+
+    def line(value: str = "") -> None:
+        parts.append("\\pard\\ql " + _rtf_escape(value) + "\\par")
+
+    line(title)
+    if meta.description.strip():
+        parts.append("\\pard\\ql " + _rtf_multiline(meta.description) + "\\par")
+        line()
+
+    for heading, value in (
+        ("ОЖИДАЕМЫЙ РЕЗУЛЬТАТ", meta.expected_result),
+        ("ФАКТИЧЕСКИЙ РЕЗУЛЬТАТ", meta.actual_result),
+    ):
+        text = (value or "").strip()
+        if not text:
+            continue
+        line(heading)
+        parts.append("\\pard\\ql " + _rtf_multiline(text) + "\\par")
+        line()
+
+    line("ШАПКА БАГ-РЕПОРТА")
+    for label, value in report_rows(meta):
+        line(f"{label}: {_inline(value)}")
+
+    line()
+    line("ШАГИ ВОСПРОИЗВЕДЕНИЯ")
+    items = user_step_items(steps)
+    if not items:
+        line("Шаги не записаны.")
+    current_group = ""
+    for number, (source_index, step) in enumerate(items, start=1):
+        group = step_group_label(step)
+        if group and group != current_group:
+            line(f"=== {group} ===")
+            current_group = group
+        elif not group:
+            current_group = ""
+        step_line = (
+            f"{number}. [{format_time(step.timestamp)}] "
+            f"{_inline(humanize_step(step))}"
+        )
+        line(step_line)
+        screenshot = images.get(source_index)
+        if screenshot is None:
+            continue
+        picture = _rtf_picture(screenshot)
+        if not picture:
+            continue
+        parts.append("\\pard\\ql " + picture + "\\par")
+    return "\n".join(parts) + "\n}"
+
+
 def _image_info(data: bytes, suffix: str) -> tuple[str, str] | None:
     for signature, ext, mime in _IMAGE_SIGNATURES:
         if data.startswith(signature):
@@ -532,34 +892,27 @@ def export_report(
     md_links: dict[int, str] = {}
     html_images: dict[int, str] = {}
     copied_files: list[Path] = []
+    exported_screenshots: list[ReportScreenshot] = []
 
-    display_number = 0
-    for index, step in enumerate(steps):
-        if not is_user_step(step):
-            continue
-        display_number += 1
-        if not step.screenshot_path:
-            continue
-        source = Path(step.screenshot_path)
-        if not source.is_file():
-            continue
-        try:
-            data = source.read_bytes()
-        except OSError:
-            continue
-        if not data:
-            continue
-        info = _image_info(data, source.suffix)
-        if info is None:
-            continue
-        extension, mime = info
+    for screenshot in collect_report_screenshots(steps):
+        extension = screenshot.extension
         screenshots_dir.mkdir(parents=True, exist_ok=True)
-        filename = f"step-{display_number:03d}{extension}"
+        filename = f"step-{screenshot.display_number:03d}{extension}"
         target = screenshots_dir / filename
-        target.write_bytes(data)
+        target.write_bytes(screenshot.data)
         copied_files.append(target)
-        md_links[index] = f"screenshots/{filename}"
-        html_images[index] = f"data:{mime};base64,{base64.b64encode(data).decode('ascii')}"
+        exported_screenshots.append(
+            ReportScreenshot(
+                step_index=screenshot.step_index,
+                display_number=screenshot.display_number,
+                path=target,
+                data=screenshot.data,
+                extension=extension,
+                mime=screenshot.mime,
+            )
+        )
+        md_links[screenshot.step_index] = f"screenshots/{filename}"
+        html_images[screenshot.step_index] = image_data_uri(screenshot)
 
     md_path = out / "bug-report.md"
     html_path = out / "bug-report.html"
@@ -602,6 +955,7 @@ def export_report(
         screenshot_count=len(copied_files),
         text=text_path,
         logcat=logcat_file,
+        screenshots=tuple(exported_screenshots),
     )
 
 

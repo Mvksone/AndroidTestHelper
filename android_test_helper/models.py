@@ -108,6 +108,7 @@ class Step:
     activity: str = ""
     fragment: str = ""
     result: str = ""
+    custom_description: str = ""
 
 
 @dataclass
@@ -279,3 +280,10 @@ class ReportMeta:
     commit_short: str = ""
     repo_path: str = ""
     working_tree_dirty: bool | None = None
+    platform_version: str = ""
+    configuration: str = ""
+    ib_type: str = ""
+    login_password: str = ""
+    dt_path: str = ""
+    expected_result: str = ""
+    actual_result: str = ""

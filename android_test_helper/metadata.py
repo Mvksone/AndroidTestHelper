@@ -122,11 +122,20 @@ def compose_report_meta(
     title: str = "",
     description: str = "",
     generated_at: datetime | None = None,
+    expected_result: str = "",
+    actual_result: str = "",
+    platform_version: str = "",
+    configuration: str = "",
+    ib_type: str = "",
+    login_password: str = "",
+    dt_path: str = "",
 ) -> ReportMeta:
     """Собрать ReportMeta из сведений об устройстве, приложении и репозитории."""
     return ReportMeta(
         title=title.strip(),
         description=description.strip(),
+        expected_result=expected_result.strip(),
+        actual_result=actual_result.strip(),
         generated_at=generated_at or now_local(),
         android_version=android.version,
         api_level=android.api_level,
@@ -140,4 +149,9 @@ def compose_report_meta(
         commit_short=git.short_commit or git.commit[:7],
         repo_path=git.repo_path,
         working_tree_dirty=git.dirty,
+        platform_version=platform_version.strip(),
+        configuration=configuration.strip(),
+        ib_type=ib_type.strip(),
+        login_password=login_password.strip(),
+        dt_path=dt_path.strip(),
     )

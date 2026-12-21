@@ -15,9 +15,17 @@ from .adb_client import AdbClient
 from .config import AppConfig, find_adb, load_config, resolve_adb, save_config
 from .helper_client import find_helper_apk
 from .metadata import compose_report_meta, get_git_info
-from .models import AndroidInfo, AppInfo, GitInfo, Step
+from .models import AndroidInfo, AppInfo, GitInfo
 from .recorder import Recorder
-from .report import create_export_directory, export_report, humanize_step, is_user_step
+from .report import (
+    collect_report_screenshots,
+    create_export_directory,
+    export_report,
+    humanize_step,
+    humanize_step_base,
+    is_user_step,
+)
+from .report_preview import ReportPreviewDialog
 from .screen_context import step_group_label
 from .utils import (
     default_export_parent,
@@ -95,6 +103,7 @@ class AndroidTestHelperApp:
         self._tree_signatures: dict[str, tuple] = {}
         self._tree_rendered_counts: dict[str, int] = {}
         self._last_export: Path | None = None
+        self._preview_dialog: ReportPreviewDialog | None = None
         self._ui_queue: queue.Queue = queue.Queue()
         self._poll_after_id: str | None = None
         self._startup_after_id: str | None = None
@@ -455,12 +464,35 @@ class AndroidTestHelperApp:
             value.grid(row=row, column=1, sticky="w", pady=3)
             self.header_values[key] = value
 
+        self.platform_version_var = tk.StringVar()
+        self.configuration_var = tk.StringVar()
+        self.ib_type_var = tk.StringVar()
+        self.login_password_var = tk.StringVar()
+        self.dt_path_var = tk.StringVar()
+        self.server_entries: dict[str, ttk.Entry] = {}
+        server_rows = (
+            ("platform_version", "Версия платформы", self.platform_version_var),
+            ("configuration", "Конфигурация", self.configuration_var),
+            ("ib_type", "Тип ИБ", self.ib_type_var),
+            ("login_password", "Лог/пар", self.login_password_var),
+            ("dt_path", "Путь к ДТ", self.dt_path_var),
+        )
+        for row, (key, title, variable) in enumerate(server_rows, start=len(rows)):
+            tk.Label(
+                body, text=title, bg=CARD, fg=MUTED, font=(FONT, 9), anchor="w"
+            ).grid(row=row, column=0, sticky="w", pady=3, padx=(0, 10))
+            entry = ttk.Entry(body, textvariable=variable, font=(FONT, 10))
+            entry.grid(row=row, column=1, sticky="ew", pady=3)
+            entry.bind("<FocusOut>", self._on_server_field_event)
+            entry.bind("<Return>", self._on_server_field_event)
+            self.server_entries[key] = entry
+
     def _build_report_fields_card(self, parent: tk.Widget) -> None:
         card, body = self._make_card(parent, "Текст баг-репорта")
         card.grid(row=2, column=0, sticky="ew", pady=(12, 0))
         body.grid_columnconfigure(0, weight=1)
         tk.Label(
-            body, text="Заголовок (необязательно)", bg=CARD, fg=MUTED, font=(FONT, 9), anchor="w"
+            body, text="Заголовок (обязательно)", bg=CARD, fg=MUTED, font=(FONT, 9), anchor="w"
         ).grid(row=0, column=0, sticky="w")
         self.title_var = tk.StringVar()
         self.title_entry = ttk.Entry(body, textvariable=self.title_var, font=(FONT, 10))
@@ -485,6 +517,56 @@ class AndroidTestHelperApp:
             pady=6,
         )
         self.description_text.grid(row=3, column=0, sticky="ew", pady=(3, 0))
+        tk.Label(
+            body,
+            text="Ожидаемый результат (необязательно)",
+            bg=CARD,
+            fg=MUTED,
+            font=(FONT, 9),
+            anchor="w",
+        ).grid(row=4, column=0, sticky="w", pady=(8, 0))
+        self.expected_text = tk.Text(
+            body,
+            width=30,
+            height=2,
+            wrap="word",
+            font=(FONT, 10),
+            bg="#FFFFFF",
+            fg=TEXT,
+            insertbackground=TEXT,
+            relief="flat",
+            highlightthickness=1,
+            highlightbackground=BORDER,
+            highlightcolor=PRIMARY,
+            padx=8,
+            pady=6,
+        )
+        self.expected_text.grid(row=5, column=0, sticky="ew", pady=(3, 0))
+        tk.Label(
+            body,
+            text="Фактический результат (необязательно)",
+            bg=CARD,
+            fg=MUTED,
+            font=(FONT, 9),
+            anchor="w",
+        ).grid(row=6, column=0, sticky="w", pady=(8, 0))
+        self.actual_text = tk.Text(
+            body,
+            width=30,
+            height=2,
+            wrap="word",
+            font=(FONT, 10),
+            bg="#FFFFFF",
+            fg=TEXT,
+            insertbackground=TEXT,
+            relief="flat",
+            highlightthickness=1,
+            highlightbackground=BORDER,
+            highlightcolor=PRIMARY,
+            padx=8,
+            pady=6,
+        )
+        self.actual_text.grid(row=7, column=0, sticky="ew", pady=(3, 0))
 
     def _build_steps_panel(self, parent: tk.Widget) -> None:
         panel = tk.Frame(parent, bg=CARD, highlightbackground=BORDER, highlightthickness=1)
@@ -531,9 +613,13 @@ class AndroidTestHelperApp:
         self.raw_tab = tk.Frame(self.steps_notebook, bg=CARD)
         self.steps_notebook.add(self.user_tab, text="Пользовательские шаги")
         self.steps_notebook.add(self.raw_tab, text="Сырые шаги")
+        self._build_user_step_actions(self.user_tab)
         self.user_steps_tree, self.user_empty_label = self._build_steps_tree(
             self.user_tab, "Действие", "Здесь появятся шаги, выполненные в эмуляторе"
         )
+        self.user_steps_tree.bind("<<TreeviewSelect>>", self._on_step_selection_changed)
+        self.user_steps_tree.bind("<F2>", self._on_edit_step_key)
+        self.user_steps_tree.bind("<Delete>", self._on_delete_step_key)
         self.raw_steps_tree, self.raw_empty_label = self._build_steps_tree(
             self.raw_tab, "Шаг", "Здесь появятся шаги, выполненные в эмуляторе"
         )
@@ -559,12 +645,37 @@ class AndroidTestHelperApp:
             footer, text="Экспортировать баг-репорт", style="Success.TButton", command=self.export_report
         )
         self.export_button.pack(side="left")
+        self.preview_button = ttk.Button(
+            footer,
+            text="Просмотр баг-репорта",
+            style="Secondary.TButton",
+            command=self.preview_report,
+        )
+        self.preview_button.pack(side="left", padx=(10, 0))
         self.open_folder_button = ttk.Button(
             footer, text="Открыть папку отчёта", style="Secondary.TButton", command=self.open_export_folder
         )
         self.open_folder_button.pack(side="left", padx=(10, 0))
 
         panel.bind("<Configure>", self._on_panel_configure)
+
+    def _build_user_step_actions(self, parent: tk.Widget) -> None:
+        bar = tk.Frame(parent, bg=CARD)
+        bar.pack(side="bottom", fill="x", pady=(8, 0))
+        self.edit_step_button = ttk.Button(
+            bar,
+            text="Редактировать шаг (F2)",
+            style="Secondary.TButton",
+            command=self.edit_selected_step,
+        )
+        self.edit_step_button.pack(side="left")
+        self.delete_step_button = ttk.Button(
+            bar,
+            text="Удалить шаг (Delete)",
+            style="Secondary.TButton",
+            command=self.delete_selected_step,
+        )
+        self.delete_step_button.pack(side="left", padx=(8, 0))
 
     def _build_steps_tree(
         self, parent: tk.Widget, heading: str, empty_text: str
@@ -613,6 +724,11 @@ class AndroidTestHelperApp:
         self.adb_var.set(self.config.adb_path)
         self.package_var.set(self.config.package_name)
         self.project_var.set(self.config.project_path)
+        self.platform_version_var.set(self.config.platform_version)
+        self.configuration_var.set(self.config.configuration)
+        self.ib_type_var.set(self.config.ib_type)
+        self.login_password_var.set(self.config.login_password)
+        self.dt_path_var.set(self.config.dt_path)
         self._selected_serial = self.config.device_serial
         self._active_package = self.config.package_name.strip()
         self._active_project = self.config.project_path.strip()
@@ -626,10 +742,19 @@ class AndroidTestHelperApp:
         self.config.device_serial = self._selected_serial
         self.config.package_name = self.package_var.get().strip()
         self.config.project_path = self.project_var.get().strip()
+        self.config.platform_version = self.platform_version_var.get().strip()
+        self.config.configuration = self.configuration_var.get().strip()
+        self.config.ib_type = self.ib_type_var.get().strip()
+        self.config.login_password = self.login_password_var.get().strip()
+        self.config.dt_path = self.dt_path_var.get().strip()
         try:
             save_config(self.config, self._config_path)
         except OSError as exc:
             self._set_message(f"Не удалось сохранить настройки: {exc}", "warning")
+
+    def _on_server_field_event(self, event=None):
+        self._save_config()
+        return None
 
     def _startup(self) -> None:
         if self._closed:
@@ -1134,6 +1259,7 @@ class AndroidTestHelperApp:
         self._busy_text = ""
         self._update_header_preview()
         self._reset_steps_view()
+        self._close_report_preview()
         self._set_message("Запись начата. Выполняйте действия в эмуляторе.", "success")
         if old_recorder is not None and old_recorder is not recorder:
             self._run_bg(old_recorder.close, None, None)
@@ -1223,6 +1349,8 @@ class AndroidTestHelperApp:
         if len(steps_list) != self._displayed_count:
             self._displayed_count = len(steps_list)
             self._update_controls()
+        else:
+            self._update_step_action_buttons()
 
     def _render_steps_tree(
         self, key: str, tree, empty_label, steps_list, human: bool
@@ -1294,9 +1422,50 @@ class AndroidTestHelperApp:
     def add_step_dialog(self) -> None:
         if self._closed or self._busy or self._recorder is None:
             return
+        value = self._open_step_text_dialog(
+            title="Добавить шаг",
+            heading="Ручной шаг",
+            hint="Опишите действие, которое нужно добавить в баг-репорт.",
+            submit_label="Добавить шаг",
+            with_screenshot=True,
+        )
+        if not value:
+            return
+        description, with_screenshot = value  # type: ignore[misc]
+        recorder = self._recorder
+        if recorder is None:
+            return
+        try:
+            step, error = recorder.add_manual_step(description, with_screenshot)
+        except Exception as exc:
+            self._set_message(f"Не удалось добавить шаг: {exc}", "error")
+            return
+        self._refresh_steps(recorder.snapshot_steps())
+        if error:
+            self._set_message("Шаг добавлен, но скриншот получить не удалось.", "warning")
+            messagebox.showwarning(
+                "Скриншот не получен",
+                f"Шаг добавлен без скриншота.\n\n{error}",
+                parent=self.root,
+            )
+        else:
+            self._set_message("Шаг добавлен в баг-репорт.", "success")
+        self._update_controls()
+        self._update_status()
+
+    def _open_step_text_dialog(
+        self,
+        *,
+        title: str,
+        heading: str,
+        hint: str,
+        submit_label: str,
+        initial: str = "",
+        with_screenshot: bool = False,
+    ) -> tuple[str, bool] | None:
         dialog = tk.Toplevel(self.root)
         dialog.withdraw()
-        dialog.title("Добавить шаг")
+        dialog.title(title)
         dialog.configure(bg=CARD)
         dialog.transient(self.root)
         dialog.resizable(False, False)
@@ -1304,14 +1473,14 @@ class AndroidTestHelperApp:
 
         tk.Label(
             dialog,
-            text="Ручной шаг",
+            text=heading,
             bg=CARD,
             fg=TEXT,
             font=(FONT, 13, "bold"),
         ).pack(anchor="w", padx=20, pady=(16, 4))
         tk.Label(
             dialog,
-            text="Опишите действие, которое нужно добавить в баг-репорт.",
+            text=hint,
             bg=CARD,
             fg=MUTED,
             font=(FONT, 9),
@@ -1334,22 +1503,26 @@ class AndroidTestHelperApp:
             pady=6,
         )
         text.pack(fill="x", padx=20)
+        if initial:
+            text.insert("1.0", initial)
         text.focus_set()
 
-        screenshot_var = tk.BooleanVar(value=True)
-        check = tk.Checkbutton(
-            dialog,
-            text="Прикрепить скриншот текущего экрана",
-            variable=screenshot_var,
-            bg=CARD,
-            activebackground=CARD,
-            fg=TEXT,
-            selectcolor=CARD,
-            font=(FONT, 9),
-            anchor="w",
-            highlightthickness=0,
-        )
-        check.pack(anchor="w", padx=16, pady=(10, 0))
+        screenshot_var: tk.BooleanVar | None = None
+        if with_screenshot:
+            screenshot_var = tk.BooleanVar(value=True)
+            check = tk.Checkbutton(
+                dialog,
+                text="Прикрепить скриншот текущего экрана",
+                variable=screenshot_var,
+                bg=CARD,
+                activebackground=CARD,
+                fg=TEXT,
+                selectcolor=CARD,
+                font=(FONT, 9),
+                anchor="w",
+                highlightthickness=0,
+            )
+            check.pack(anchor="w", padx=16, pady=(10, 0))
 
         buttons = tk.Frame(dialog, bg=CARD)
         buttons.pack(fill="x", padx=20, pady=(14, 16))
@@ -1359,7 +1532,8 @@ class AndroidTestHelperApp:
             if not description:
                 messagebox.showwarning("Пустой шаг", "Введите описание шага.", parent=dialog)
                 return
-            result["value"] = (description, bool(screenshot_var.get()))
+            screenshot = bool(screenshot_var.get()) if screenshot_var is not None else False
+            result["value"] = (description, screenshot)
             dialog.destroy()
 
         def cancel() -> None:
@@ -1367,7 +1541,7 @@ class AndroidTestHelperApp:
             dialog.destroy()
 
         ttk.Button(buttons, text="Отмена", style="Secondary.TButton", command=cancel).pack(side="right")
-        ttk.Button(buttons, text="Добавить шаг", style="Success.TButton", command=submit).pack(
+        ttk.Button(buttons, text=submit_label, style="Success.TButton", command=submit).pack(
             side="right", padx=(0, 8)
         )
         dialog.protocol("WM_DELETE_WINDOW", cancel)
@@ -1386,29 +1560,105 @@ class AndroidTestHelperApp:
         dialog.deiconify()
         dialog.grab_set()
         self.root.wait_window(dialog)
+        return result["value"]  # type: ignore[return-value]
 
-        value = result["value"]
+    def _selected_user_step_index(self) -> int | None:
+        recorder = self._recorder
+        tree = getattr(self, "user_steps_tree", None)
+        if recorder is None or tree is None:
+            return None
+        selection = tree.selection()
+        if not selection:
+            return None
+        try:
+            index = int(selection[0])
+        except (TypeError, ValueError):
+            return None
+        steps = recorder.snapshot_steps()
+        if index < 0 or index >= len(steps) or not is_user_step(steps[index]):
+            return None
+        return index
+
+    def _on_step_selection_changed(self, event=None) -> None:
+        self._update_step_action_buttons()
+
+    def _on_edit_step_key(self, event=None) -> str:
+        self.edit_selected_step()
+        return "break"
+
+    def _on_delete_step_key(self, event=None) -> str:
+        self.delete_selected_step()
+        return "break"
+
+    def _update_step_action_buttons(self) -> None:
+        if not hasattr(self, "edit_step_button"):
+            return
+        enabled = (
+            self._recorder is not None
+            and not self._busy
+            and self._selected_user_step_index() is not None
+        )
+        state = "normal" if enabled else "disabled"
+        self.edit_step_button.configure(state=state)
+        self.delete_step_button.configure(state=state)
+
+    def edit_selected_step(self) -> None:
+        if self._closed or self._busy:
+            return
+        recorder = self._recorder
+        index = self._selected_user_step_index()
+        if recorder is None or index is None:
+            self._set_message("Выберите шаг в списке пользовательских шагов.", "warning")
+            return
+        steps = recorder.snapshot_steps()
+        if index >= len(steps):
+            return
+        initial = humanize_step_base(steps[index])
+        value = self._open_step_text_dialog(
+            title="Редактировать шаг",
+            heading="Редактирование шага",
+            hint="Измените описание шага для пользовательской области и отчёта.",
+            submit_label="Сохранить",
+            initial=initial,
+        )
         if not value:
             return
-        description, with_screenshot = value  # type: ignore[misc]
-        recorder = self._recorder
-        if recorder is None:
-            return
+        description, _with_screenshot = value
         try:
-            step, error = recorder.add_manual_step(description, with_screenshot)
+            recorder.edit_step(index, description)
         except Exception as exc:
-            self._set_message(f"Не удалось добавить шаг: {exc}", "error")
+            self._set_message(f"Не удалось изменить шаг: {exc}", "error")
             return
         self._refresh_steps(recorder.snapshot_steps())
-        if error:
-            self._set_message("Шаг добавлен, но скриншот получить не удалось.", "warning")
-            messagebox.showwarning(
-                "Скриншот не получен",
-                f"Шаг добавлен без скриншота.\n\n{error}",
-                parent=self.root,
-            )
-        else:
-            self._set_message("Шаг добавлен в баг-репорт.", "success")
+        self._set_message("Шаг изменён.", "success")
+        self._update_controls()
+        self._update_status()
+
+    def delete_selected_step(self) -> None:
+        if self._closed or self._busy:
+            return
+        recorder = self._recorder
+        index = self._selected_user_step_index()
+        if recorder is None or index is None:
+            self._set_message("Выберите шаг в списке пользовательских шагов.", "warning")
+            return
+        steps = recorder.snapshot_steps()
+        if index >= len(steps):
+            return
+        step_text = " ".join(humanize_step(steps[index]).split())
+        if not messagebox.askyesno(
+            "Удалить шаг",
+            f"Удалить выбранный шаг?\n\n{step_text}",
+            parent=self.root,
+        ):
+            return
+        try:
+            recorder.delete_step(index)
+        except Exception as exc:
+            self._set_message(f"Не удалось удалить шаг: {exc}", "error")
+            return
+        self._refresh_steps(recorder.snapshot_steps())
+        self._set_message("Шаг удалён.", "success")
         self._update_controls()
         self._update_status()
 
@@ -1474,8 +1724,23 @@ class AndroidTestHelperApp:
         )
 
     # ------------------------------------------------------------------ экспорт
+    def _ensure_report_title(self) -> bool:
+        if self.title_var.get().strip():
+            return True
+        self._set_message(
+            "Заполните поле «Заголовок»: без него баг-репорт сформировать нельзя.",
+            "warning",
+        )
+        try:
+            self.title_entry.focus_set()
+        except tk.TclError:
+            pass
+        return False
+
     def export_report(self) -> None:
         if self._closed or self._busy:
+            return
+        if not self._ensure_report_title():
             return
         recorder = self._recorder
         if recorder is None:
@@ -1512,19 +1777,8 @@ class AndroidTestHelperApp:
 
         if self._recording:
             self.stop_recording()
-        title = self.title_var.get().strip()
-        description = self.description_text.get("1.0", "end").strip()
-        fields = {
-            "serial": self._selected_serial,
-            "package": self.package_var.get().strip(),
-            "project": self.project_var.get().strip(),
-        }
-        session = (
-            self._session_android,
-            self._session_app,
-            self._session_git,
-            self._session_serial,
-        )
+        self._close_report_preview()
+        context = self._collect_report_context()
         client = self.client
         git_reader = self._git_reader
         out_parent = Path(parent)
@@ -1536,24 +1790,19 @@ class AndroidTestHelperApp:
         self._update_status()
 
         def work():
-            recorder.wait_for_screenshots()
-            steps = recorder.snapshot_steps()
-            android, app, git = self._resolve_export_metadata(fields, session, client, git_reader)
-            meta = compose_report_meta(
-                android,
-                app,
-                git,
-                fields["serial"] or session[3],
-                title,
-                description,
+            meta, steps = self._compose_report_data(
+                recorder, context, client, git_reader
             )
-            out_dir = create_export_directory(out_parent, meta.package_name or fields["package"])
-            return export_report(
+            out_dir = create_export_directory(
+                out_parent, meta.package_name or context["fields"]["package"]
+            )
+            result = export_report(
                 out_dir,
                 meta,
                 steps,
                 logcat_path=recorder.logcat_path,
             )
+            return meta, steps, result
 
         self._run_bg(work, lambda result: self._on_export_done(result, out_parent), self._on_export_failed)
 
@@ -1597,9 +1846,96 @@ class AndroidTestHelperApp:
             git = GitInfo(repo_path=project)
         return android, app, git
 
-    def _on_export_done(self, result, parent: Path) -> None:
+    def _collect_report_context(self) -> dict:
+        """Снимок полей формы, из которого собирается баг-репорт."""
+        return {
+            "title": self.title_var.get().strip(),
+            "description": self.description_text.get("1.0", "end").strip(),
+            "expected_result": self.expected_text.get("1.0", "end").strip(),
+            "actual_result": self.actual_text.get("1.0", "end").strip(),
+            "server_fields": {
+                "platform_version": self.platform_version_var.get().strip(),
+                "configuration": self.configuration_var.get().strip(),
+                "ib_type": self.ib_type_var.get().strip(),
+                "login_password": self.login_password_var.get().strip(),
+                "dt_path": self.dt_path_var.get().strip(),
+            },
+            "fields": {
+                "serial": self._selected_serial,
+                "package": self.package_var.get().strip(),
+                "project": self.project_var.get().strip(),
+            },
+            "session": (
+                self._session_android,
+                self._session_app,
+                self._session_git,
+                self._session_serial,
+            ),
+        }
+
+    @staticmethod
+    def _compose_report_data(recorder, context: dict, client, git_reader):
+        recorder.wait_for_screenshots()
+        steps = recorder.snapshot_steps()
+        fields = context["fields"]
+        session = context["session"]
+        android, app, git = AndroidTestHelperApp._resolve_export_metadata(
+            fields, session, client, git_reader
+        )
+        meta = compose_report_meta(
+            android,
+            app,
+            git,
+            fields["serial"] or session[3],
+            context["title"],
+            context["description"],
+            expected_result=context["expected_result"],
+            actual_result=context["actual_result"],
+            **context["server_fields"],
+        )
+        return meta, steps
+
+    def preview_report(self) -> None:
+        """Сформировать предпросмотр отчёта из текущих шагов до экспорта."""
+        if self._closed or self._busy:
+            return
+        if not self._ensure_report_title():
+            return
+        recorder = self._recorder
+        if recorder is None:
+            self._set_message(
+                "Сначала начните запись и выполните действия в эмуляторе или добавьте шаг вручную.",
+                "warning",
+            )
+            return
+        if recorder.step_count() == 0:
+            self._set_message(
+                "Пока нет шагов для просмотра. Выполните действия в эмуляторе или добавьте шаг вручную.",
+                "warning",
+            )
+            return
+
+        context = self._collect_report_context()
+        client = self.client
+        git_reader = self._git_reader
+        self._busy = True
+        self._busy_text = "… Подготовка просмотра баг-репорта"
+        self._set_message(
+            "Формирую предпросмотр баг-репорта: шапка, шаги, скриншоты…",
+            "info",
+        )
+        self._update_controls()
+        self._update_status()
+
+        def work():
+            return self._compose_report_data(recorder, context, client, git_reader)
+
+        self._run_bg(work, self._on_preview_ready, self._on_preview_failed)
+
+    def _on_export_done(self, payload, parent: Path) -> None:
         if self._closed:
             return
+        meta, steps, result = payload
         self._busy = False
         self._busy_text = ""
         self._last_export = result.directory
@@ -1612,13 +1948,7 @@ class AndroidTestHelperApp:
         )
         self._update_controls()
         self._update_status()
-        open_report = messagebox.askyesno(
-            "Баг-репорт готов",
-            f"Баг-репорт сохранён:\n{result.directory}\n\nОткрыть HTML-отчёт в браузере?",
-            parent=self.root,
-        )
-        if open_report:
-            self._open_report(result.html)
+        self._open_report_preview(meta, steps, result=result)
 
     def _on_export_failed(self, exc: Exception) -> None:
         if self._closed:
@@ -1629,6 +1959,59 @@ class AndroidTestHelperApp:
         self._update_controls()
         self._update_status()
         messagebox.showerror("Ошибка экспорта", str(exc), parent=self.root)
+
+    def _on_preview_ready(self, payload) -> None:
+        if self._closed:
+            return
+        meta, steps = payload
+        self._busy = False
+        self._busy_text = ""
+        self._set_message("Форма просмотра баг-репорта открыта.", "success")
+        self._update_controls()
+        self._update_status()
+        self._open_report_preview(meta, steps)
+
+    def _on_preview_failed(self, exc: Exception) -> None:
+        if self._closed:
+            return
+        self._busy = False
+        self._busy_text = ""
+        self._set_message(f"Не удалось сформировать предпросмотр: {exc}", "error")
+        self._update_controls()
+        self._update_status()
+        messagebox.showerror("Ошибка просмотра", str(exc), parent=self.root)
+
+    def _open_report_preview(self, meta, steps, result=None) -> None:
+        """Открыть отдельную форму с текстом отчёта и скриншотами."""
+        self._close_report_preview()
+        screenshots = (
+            result.screenshots
+            if result is not None
+            else collect_report_screenshots(steps)
+        )
+        self._preview_dialog = ReportPreviewDialog(
+            self.root,
+            meta,
+            steps,
+            screenshots=screenshots,
+            html_path=result.html if result is not None else None,
+            export_dir=result.directory if result is not None else None,
+            on_close=self._on_report_preview_closed,
+        )
+        try:
+            self._preview_dialog.window.lift()
+            self._preview_dialog.window.focus_set()
+        except tk.TclError:
+            pass
+
+    def _on_report_preview_closed(self) -> None:
+        self._preview_dialog = None
+
+    def _close_report_preview(self) -> None:
+        dialog = self._preview_dialog
+        self._preview_dialog = None
+        if dialog is not None:
+            dialog.close()
 
     def open_export_folder(self) -> None:
         if self._last_export is None or not self._last_export.exists():
@@ -1856,6 +2239,13 @@ class AndroidTestHelperApp:
         self.export_button.configure(
             state="normal" if (self._recorder is not None and not self._busy) else "disabled"
         )
+        self.preview_button.configure(
+            state=(
+                "normal"
+                if (self._recorder is not None and not self._busy)
+                else "disabled"
+            )
+        )
         self.open_folder_button.configure(
             state=(
                 "normal"
@@ -1876,6 +2266,7 @@ class AndroidTestHelperApp:
         self.helper_install_button.configure(
             state="normal" if can_install_helper else "disabled"
         )
+        self._update_step_action_buttons()
 
     def _update_status(self) -> None:
         if not hasattr(self, "status_label"):
@@ -2047,6 +2438,7 @@ class AndroidTestHelperApp:
         self._poll_after_id = None
         self._startup_after_id = None
         self._stop_helper_monitor()
+        self._close_report_preview()
         if self._recorder is not None:
             try:
                 self._recorder.close()

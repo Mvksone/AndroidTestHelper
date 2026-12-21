@@ -18,6 +18,11 @@ class AppConfig:
     package_name: str = ""
     project_path: str = ""
     export_dir: str = ""
+    platform_version: str = ""
+    configuration: str = ""
+    ib_type: str = ""
+    login_password: str = ""
+    dt_path: str = ""
 
 
 def default_config_path() -> Path:

@@ -28,6 +28,11 @@ class ConfigTests(unittest.TestCase):
                 package_name="com.example.app",
                 project_path="C:/repo",
                 export_dir="C:/reports",
+                platform_version="8.3.27.1859",
+                configuration="УТ 11.5",
+                ib_type="Клиент-серверная",
+                login_password="admin/admin",
+                dt_path="C:/DT",
             )
             save_config(original, path)
             self.assertTrue(path.is_file())

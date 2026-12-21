@@ -1,8 +1,10 @@
-"""Сквозной тест GUI: подключение (fake adb) → запись → экспорт."""
+"""Сквозной тест GUI: подключение (fake adb) → запись → просмотр → экспорт."""
 
 from __future__ import annotations
 
+import base64
 import os
+import re
 import tempfile
 import threading
 import time
@@ -10,6 +12,8 @@ import tkinter as tk
 import unittest
 from pathlib import Path
 from unittest.mock import patch
+from urllib.parse import unquote, urlparse
+from urllib.request import url2pathname
 
 from android_test_helper.config import AppConfig, save_config
 from android_test_helper.gui import AndroidTestHelperApp
@@ -22,7 +26,10 @@ from android_test_helper.models import (
     TouchConfig,
 )
 
-PNG = b"\x89PNG\r\n\x1a\n" + b"fake-png"
+PNG = base64.b64decode(
+    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4"
+    "nGP4z8DwHwAFAAH/iZk9HQAAAABJRU5ErkJggg=="
+)
 UI_XML = (
     "<?xml version='1.0' encoding='UTF-8' standalone='yes' ?>"
     '<hierarchy rotation="0"><node index="0" text="" resource-id="" '
@@ -206,6 +213,16 @@ def pump(root: tk.Tk, predicate, timeout: float = 6.0) -> bool:
     return bool(predicate())
 
 
+def clipboard_image_path(html: str) -> Path | None:
+    match = re.search(r'<img[^>]+src="(file:[^"]+)"', html)
+    if match is None:
+        return None
+    parsed = urlparse(match.group(1))
+    if parsed.scheme != "file":
+        return None
+    return Path(url2pathname(unquote(parsed.path)))
+
+
 @unittest.skipIf(not hasattr(tk, "Tk"), "Tkinter недоступен")
 class GuiWorkflowTests(unittest.TestCase):
     def test_connection_recording_and_export(self) -> None:
@@ -269,6 +286,13 @@ class GuiWorkflowTests(unittest.TestCase):
 
                     app.title_var.set("Не сохраняется вход")
                     app.description_text.insert("1.0", "Открыть приложение и нажать «Войти»")
+                    app.expected_text.insert("1.0", "Открывается главный экран")
+                    app.actual_text.insert("1.0", "Остаётся экран входа")
+                    app.platform_version_var.set("8.3.27.1859")
+                    app.configuration_var.set("Управление торговлей 11.5")
+                    app.ib_type_var.set("Клиент-серверная")
+                    app.login_password_var.set("admin/admin")
+                    app.dt_path_var.set("C:/DT")
 
                     app.start_recording()
                     self.assertTrue(
@@ -335,6 +359,55 @@ class GuiWorkflowTests(unittest.TestCase):
                         )
                     )
 
+                    # Без заголовка отчёт не формируется ни для просмотра, ни для экспорта.
+                    app.title_var.set("   ")
+                    app.preview_report()
+                    self.assertIsNone(app._preview_dialog)
+                    self.assertIn("Заголовок", app.message_label.cget("text"))
+                    self.assertIsNone(app._last_export)
+                    app.export_report()
+                    self.assertIsNone(app._last_export)
+                    self.assertIn("Заголовок", app.message_label.cget("text"))
+                    app.title_var.set("Не сохраняется вход")
+
+                    # Форму просмотра можно открыть до экспорта: отчёт строится
+                    # из текущих шагов, а копирование включает скриншоты.
+                    self.assertIsNone(app._last_export)
+                    app.preview_report()
+                    self.assertTrue(
+                        pump(
+                            root,
+                            lambda: not app._busy and app._preview_dialog is not None,
+                        ),
+                        app.message_label.cget("text"),
+                    )
+                    before_export = app._preview_dialog
+                    assert before_export is not None
+                    before_text = before_export.text.get("1.0", "end")
+                    self.assertIn("Нажал на кнопку «Войти»", before_text)
+                    self.assertIn("Скриншот шага 1", before_text)
+                    self.assertEqual(len(before_export._photos), 1)
+                    with patch(
+                        "android_test_helper.report_preview.copy_rich_clipboard",
+                        return_value=True,
+                    ) as before_clipboard:
+                        before_export.copy_report()
+                        root.update()
+                    before_copied = before_clipboard.call_args.kwargs
+                    self.assertIn("<img ", before_copied["html"])
+                    self.assertIn('src="file:///', before_copied["html"])
+                    copied_image = clipboard_image_path(before_copied["html"])
+                    self.assertIsNotNone(copied_image)
+                    assert copied_image is not None
+                    self.assertTrue(copied_image.is_file())
+                    self.assertIn("data:image/png;base64,", before_copied["html"])
+                    self.assertNotIn("<style", before_copied["html"])
+                    self.assertNotIn("<table", before_copied["html"])
+                    self.assertIn("\\pngblip", before_copied["rtf"])
+                    self.assertNotIn("\\fs28", before_copied["rtf"])
+                    self.assertNotIn("\\b", before_copied["rtf"])
+                    self.assertEqual(list(export_parent.iterdir()), [])
+
                     app.export_report()
                     self.assertTrue(
                         pump(root, lambda: app._last_export is not None and not app._busy),
@@ -358,6 +431,19 @@ class GuiWorkflowTests(unittest.TestCase):
                     self.assertIn("| Версия приложения | 1.2.3 (versionCode 45) |", md)
                     self.assertIn("| Ветка | feature/login |", md)
                     self.assertIn(f"| Коммит | abcdef1 ({COMMIT}) |", md)
+                    self.assertIn("| Версия платформы | 8.3.27.1859 |", md)
+                    self.assertIn("| Конфигурация | Управление торговлей 11.5 |", md)
+                    self.assertIn("| Тип ИБ | Клиент-серверная |", md)
+                    self.assertIn("| Лог/пар | admin/admin |", md)
+                    self.assertIn("| Путь к ДТ | C:/DT |", md)
+                    self.assertNotIn("Git-репозиторий", md)
+                    self.assertNotIn(str(tmp_path / "repo"), md)
+                    self.assertNotIn("Состояние рабочей копии", md)
+                    self.assertNotIn("Дата формирования", md)
+                    self.assertIn("## Ожидаемый результат", md)
+                    self.assertIn("Открывается главный экран", md)
+                    self.assertIn("## Фактический результат", md)
+                    self.assertIn("Остаётся экран входа", md)
                     self.assertIn("Не сохраняется вход", md)
                     self.assertIn("Нажал на кнопку «Войти»", md)
                     self.assertIn(
@@ -371,11 +457,92 @@ class GuiWorkflowTests(unittest.TestCase):
                     self.assertIn("Баг-репорт сохранён", app.message_label.cget("text"))
                     self.assertTrue(errors == [], errors)
 
+                    # После экспорта открывается отдельная форма просмотра
+                    # с текстом отчёта и встроенными скриншотами.
+                    preview = app._preview_dialog
+                    self.assertIsNotNone(preview)
+                    assert preview is not None
+                    root.update()
+                    preview_text = preview.text.get("1.0", "end")
+                    self.assertIn("Не сохраняется вход", preview_text)
+                    self.assertIn("Нажал на кнопку «Войти»", preview_text)
+                    self.assertIn("Скриншот шага 1", preview_text)
+                    self.assertEqual(len(preview._photos), 1)
+                    self.assertEqual(str(app.preview_button["state"]), "normal")
+                    with patch(
+                        "android_test_helper.report_preview.copy_rich_clipboard",
+                        return_value=True,
+                    ) as clipboard_writer:
+                        preview.copy_report()
+                        root.update()
+                    copied = clipboard_writer.call_args.kwargs
+                    self.assertIn("<img ", copied["html"])
+                    self.assertIn('src="file:///', copied["html"])
+                    copied_image = clipboard_image_path(copied["html"])
+                    self.assertIsNotNone(copied_image)
+                    assert copied_image is not None
+                    self.assertTrue(copied_image.is_file())
+                    self.assertIn("data:image/png;base64,", copied["html"])
+                    self.assertNotIn("<style", copied["html"])
+                    self.assertNotIn("<table", copied["html"])
+                    self.assertIn("\\pngblip", copied["rtf"])
+                    self.assertNotIn("\\fs28", copied["rtf"])
+                    self.assertNotIn("\\b", copied["rtf"])
+                    self.assertIn("Нажал на кнопку «Войти»", copied["text"])
+                    self.assertIn(
+                        "Баг-репорт скопирован",
+                        preview.status_label.cget("text"),
+                    )
+
                     # повторный экспорт того же сеанса создаёт новую папку
                     first_dir = app._last_export
                     app.export_report()
                     self.assertTrue(pump(root, lambda: app._last_export != first_dir and not app._busy))
                     self.assertNotEqual(app._last_export, first_dir)
+                    self.assertIsNotNone(app._preview_dialog)
+                    self.assertIsNot(app._preview_dialog, preview)
+
+                    # Кнопки редактирования и удаления пользовательского шага
+                    recorder = app._recorder
+                    assert recorder is not None
+                    recorder.add_manual_step("Ручной шаг", False)
+                    app._refresh_steps(recorder.snapshot_steps())
+                    app.user_steps_tree.selection_set("1")
+                    root.update()
+                    self.assertEqual(str(app.edit_step_button["state"]), "normal")
+                    self.assertEqual(str(app.delete_step_button["state"]), "normal")
+                    self.assertTrue(app.user_steps_tree.bind("<F2>"))
+                    self.assertTrue(app.user_steps_tree.bind("<Delete>"))
+                    with patch.object(
+                        app,
+                        "_open_step_text_dialog",
+                        return_value=("Изменённый ручной шаг", False),
+                    ):
+                        app.edit_selected_step()
+                    self.assertEqual(
+                        recorder.snapshot_steps()[1].custom_description,
+                        "Изменённый ручной шаг",
+                    )
+                    self.assertEqual(
+                        app.user_steps_tree.item("1", "values")[2],
+                        "Изменённый ручной шаг",
+                    )
+                    app.user_steps_tree.selection_set("1")
+                    with patch(
+                        "android_test_helper.gui.messagebox.askyesno",
+                        return_value=True,
+                    ):
+                        app.delete_selected_step()
+                    self.assertEqual(recorder.step_count(), 1)
+                    self.assertEqual(
+                        [
+                            iid
+                            for iid in app.user_steps_tree.get_children()
+                            if not str(iid).startswith("group-")
+                        ],
+                        ["0"],
+                    )
+                    self.assertEqual(str(app.delete_step_button["state"]), "disabled")
                 finally:
                     if not app._closed:
                         app._on_close()
