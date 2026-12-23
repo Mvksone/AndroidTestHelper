@@ -10,12 +10,14 @@ from android_test_helper.screen_context import (
     ScreenTracker,
     activity_short,
     describe_ui_change,
+    describe_ui_changes,
     detect_form_change,
     detect_new_dialog,
     detect_new_elements,
     detect_new_message,
     format_context,
     fragment_short,
+    merge_result_text,
     parse_activity_from_dumpsys,
     parse_key_event,
     parse_logcat_line,
@@ -320,6 +322,44 @@ class ChangeDetectionTests(unittest.TestCase):
         ))
         self.assertEqual(
             detect_form_change(pre, post), "появилось поле «Код из SMS»"
+        )
+
+    def test_fragment_and_error_message_are_listed_together(self) -> None:
+        pre = UiSnapshot.from_xml(TITLE_XML)
+        post = UiSnapshot.from_xml(hierarchy(
+            '<node text="Не удалось выполнить задачу" resource-id="" '
+            'class="android.widget.TextView" package="com.example.app" '
+            'bounds="[60,1800][1020,1900]" />'
+        ))
+        changes = describe_ui_changes(
+            pre,
+            post,
+            ScreenContext(title="Вход", fragment="OldFragment"),
+            ScreenContext(
+                title="Вход",
+                fragment="ReceiptRecountSkuFragment",
+            ),
+        )
+        self.assertIn(
+            "открылся фрагмент «ReceiptRecountSkuFragment»", changes
+        )
+        self.assertIn(
+            "появилось сообщение «Не удалось выполнить задачу»", changes
+        )
+
+    def test_merge_result_text_does_not_repeat_details(self) -> None:
+        merged = merge_result_text(
+            "открылся фрагмент «ReceiptRecountSkuFragment»",
+            "появилось сообщение «Не удалось выполнить задачу»",
+        )
+        self.assertEqual(
+            merged,
+            "открылся фрагмент «ReceiptRecountSkuFragment»; "
+            "появилось сообщение «Не удалось выполнить задачу»",
+        )
+        self.assertEqual(
+            merge_result_text(merged, "появилось сообщение «Не удалось выполнить задачу»"),
+            merged,
         )
 
     def test_touch_motion_is_parsed_from_logcat(self) -> None:

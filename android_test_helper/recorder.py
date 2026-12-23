@@ -24,12 +24,15 @@ from .screen_context import (
     ScreenTracker,
     activity_short,
     describe_ui_change,
+    describe_ui_changes,
     detect_form_change,
     fragment_short,
+    merge_result_text,
     parse_key_event,
     parse_logcat_line,
     parse_touch_motion,
 )
+from .step_compaction import compact_scan_chain
 from .ui_hierarchy import (
     UiSnapshot,
     describe_element,
@@ -74,7 +77,7 @@ _KEYBOARD_PACKAGE_MARKERS = (
 )
 
 # Типы шагов, которым можно приписать результат (открылся диалог/сообщение).
-_RESULT_ACTIONS = ("tap", "long_press", "key", "input", "swipe", "multi")
+_RESULT_ACTIONS = ("tap", "long_press", "key", "input", "swipe", "multi", "scan")
 
 # Признаки текста сообщения/ошибки в событиях содержимого.
 _MESSAGE_MARKERS = (
@@ -135,6 +138,9 @@ _DIAGNOSTIC_LABELS: dict[str, str] = {
     "results_without_post_snapshot": (
         "Результаты без пост-снимка до следующего действия"
     ),
+    "duplicate_key_steps": "Повторные клавиши без изменения экрана",
+    "scroll_without_touch": "Прокрутки без реального касания",
+    "scan_chains_compacted": "Свёрнутые сценарии сканирования ШК",
 }
 
 
@@ -275,6 +281,11 @@ class Recorder:
             deque(maxlen=20)
         )
         self._recent_key_steps: deque[tuple[str, float, float]] = deque(maxlen=50)
+        self._last_key_step: tuple[
+            str, tuple | None, tuple[str, str, str], float
+        ] | None = None
+        self._last_swipe_gesture_time = 0.0
+        self._scan_aliases: dict[int, Step] = {}
         self._events_field: UiElement | None = None
         self._events_field_key = ""
         self._events_field_seq = 0
@@ -486,6 +497,9 @@ class Recorder:
             self._touch_seq = 0
             self._recent_touches.clear()
         self._recent_key_steps.clear()
+        self._last_key_step = None
+        self._last_swipe_gesture_time = 0.0
+        self._scan_aliases.clear()
         self._events_field = None
         self._events_field_key = ""
         self._events_field_seq = 0
@@ -565,6 +579,19 @@ class Recorder:
             self._worker.start()
 
     def stop(self) -> None:
+        was_recording = self._recording
+        # Сначала останавливаем фоновый опрос, затем делаем последний снимок:
+        # ошибка или сообщение могли появиться прямо перед остановкой записи.
+        self._ui_stop.set()
+        ui_thread = self._ui_thread
+        if (
+            ui_thread is not None
+            and ui_thread is not threading.current_thread()
+            and ui_thread.is_alive()
+        ):
+            ui_thread.join(timeout=2.0)
+        if was_recording:
+            self._finalize_ui_on_stop()
         self._stop_event.set()
         helper = self._helper_client
         if helper is not None:
@@ -600,6 +627,33 @@ class Recorder:
             ui_thread = None
         if ui_thread is not None and ui_thread.is_alive():
             ui_thread.join(timeout=2.0)
+
+    def _finalize_ui_on_stop(self) -> None:
+        """Обработать последний снимок перед остановкой записи."""
+        try:
+            # Шаг последнего касания мог ещё ждать helper-событие.
+            self._flush_pending_click_events(time.monotonic() + 5.0)
+            if self._ui_dump is None and self._helper_client is None:
+                return
+            snapshot = self._fetch_snapshot()
+            if snapshot is None:
+                return
+            previous, _ = self._latest_snapshot()
+            if previous is not None and self._snapshots_equal(previous, snapshot):
+                return
+            with self._snapshot_lock:
+                previous_entry = (
+                    self._snapshot_history[-1]
+                    if self._snapshot_history
+                    else None
+                )
+            self._tracker.update_from_ui(snapshot, self._display)
+            self._store_snapshot(snapshot)
+            if previous_entry is not None:
+                self._record_ui_diff(previous_entry, snapshot, force_attach=True)
+            self._process_snapshot_for_input(snapshot, time.monotonic())
+        except Exception:
+            pass
 
     def close(self) -> None:
         if self._closed:
@@ -708,6 +762,8 @@ class Recorder:
             return
         now = time.monotonic()
         key_label = gesture.description.removeprefix("Нажата кнопка:").strip()
+        if gesture.action in ("swipe", "multi"):
+            self._last_swipe_gesture_time = now
         if gesture.action == "key":
             key_time = gesture.event_time or 0.0
             with self._step_lock:
@@ -734,6 +790,47 @@ class Recorder:
                 return
         snapshot, _ = self._latest_snapshot()
         context = self._tracker.context()
+        if gesture.action == "key" and snapshot is not None:
+            with self._step_lock:
+                last_user = next(
+                    (
+                        candidate
+                        for candidate in reversed(self._steps)
+                        if not candidate.raw_only
+                    ),
+                    None,
+                )
+                info = self._last_key_step
+                if (
+                    last_user is not None
+                    and last_user.action == "key"
+                    and last_user.description == gesture.description
+                    and not (last_user.result or "").strip()
+                    and info is not None
+                    and info[0] == key_label
+                    and info[1] == self._snapshot_signature(snapshot)
+                    and info[2] == context.key
+                    and now - info[3] <= 2.0
+                ):
+                    raw_step = Step(
+                        action=gesture.action,
+                        description=gesture.description,
+                        timestamp=now_local(),
+                        raw_only=True,
+                        screen_title=context.title,
+                        activity=context.activity,
+                        fragment=context.fragment,
+                    )
+                    self._steps.append(raw_step)
+                    self._last_key_event_time = now
+                    self._last_key_step = (
+                        key_label,
+                        self._snapshot_signature(snapshot),
+                        context.key,
+                        now,
+                    )
+                    self._count("duplicate_key_steps")
+                    return
         if gesture.action in ("tap", "long_press", "swipe", "multi"):
             resolved = self._describe_gesture(gesture, snapshot) if snapshot is not None else None
             if resolved is not None:
@@ -794,8 +891,15 @@ class Recorder:
                 self._recent_key_steps.append(
                     (key_label, gesture.event_time or 0.0, action_time)
                 )
+                self._last_key_step = (
+                    key_label,
+                    self._snapshot_signature(snapshot) if snapshot is not None else None,
+                    context.key,
+                    action_time,
+                )
             if gesture.action == "key":
                 self._last_key_event_time = action_time
+            self._maybe_compact_scan_chain()
         self._queue.put((step, self._screenshot_delay))
         self._apply_pending_event_result(step)
         if self._semantic_events_active() and gesture.action in ("tap", "long_press"):
@@ -1075,11 +1179,11 @@ class Recorder:
         if time.monotonic() - moment > 2.0:
             return
         target = next((step for step in steps if id(step) == step_id), None)
+        target = self._result_target_locked(target)
         if (
             target is None
             or target.raw_only
-            or target.result
-            or target.action not in ("tap", "long_press", "key")
+            or target.action not in ("tap", "long_press", "key", "scan")
         ):
             return
         if event.fragment:
@@ -1087,7 +1191,7 @@ class Recorder:
         else:
             result = f"открылась активность «{activity_short(event.activity)}»"
         with self._step_lock:
-            target.result = result
+            target.result = merge_result_text(target.result, result)
 
     # ------------------------------------------------------------------ uiautomator events
     def _start_ui_events(self) -> bool:
@@ -1319,6 +1423,35 @@ class Recorder:
                 return True
         return False
 
+    def _result_target_locked(self, step: Step | None) -> Step | None:
+        """Заменить скрытый шаг свёрнутого сценария его итоговым шагом."""
+        if step is None:
+            return None
+        return self._scan_aliases.get(id(step), step)
+
+    def _maybe_compact_scan_chain(self) -> None:
+        """Свернуть завершённую цепочку сканирования ШК в один шаг."""
+        if not self._recording:
+            return
+        with self._step_lock:
+            compacted = compact_scan_chain(self._steps)
+            if compacted is None:
+                return
+            synthetic, send_step, chain_steps = compacted
+            moment = next(
+                (
+                    action_moment
+                    for step_id, action_moment in reversed(self._action_events)
+                    if step_id == id(send_step)
+                ),
+                None,
+            )
+            if moment is not None:
+                self._action_events.append((id(synthetic), moment))
+            for step in chain_steps:
+                self._scan_aliases[id(step)] = synthetic
+            self._count("scan_chains_compacted")
+
     def _set_recent_event_result(self, result: str, now: float) -> None:
         """Приписать результат последнему действию или отложить его до шага."""
         if not result:
@@ -1332,9 +1465,12 @@ class Recorder:
                         (step for step in self._steps if id(step) == step_id),
                         None,
                     )
+                    target = self._result_target_locked(target)
                     if target is not None:
-                        if target.action in _RESULT_ACTIONS and not target.result:
-                            target.result = result
+                        if target.action in _RESULT_ACTIONS:
+                            target.result = merge_result_text(
+                                target.result, result
+                            )
                         return
             self._pending_event_results.append((now, result))
             while (
@@ -1346,7 +1482,9 @@ class Recorder:
 
     def _apply_pending_event_result(self, step: Step) -> None:
         """Дописать шагу результат, пришедший из событий чуть раньше него."""
-        if step.action not in _RESULT_ACTIONS or step.result:
+        with self._step_lock:
+            step = self._result_target_locked(step) or step
+        if step.action not in _RESULT_ACTIONS:
             return
         now = time.monotonic()
         with self._step_lock:
@@ -1358,7 +1496,9 @@ class Recorder:
                 self._pending_event_results.popleft()
             if not self._pending_event_results:
                 return
-            step.result = self._pending_event_results[-1][1]
+            step.result = merge_result_text(
+                step.result, self._pending_event_results[-1][1]
+            )
             self._pending_event_results.clear()
 
     def _handle_message_event(self, event: UiEvent, now: float) -> None:
@@ -1409,6 +1549,7 @@ class Recorder:
         )
         with self._step_lock:
             self._steps.append(step)
+            self._maybe_compact_scan_chain()
         self._queue.put((step, self._screenshot_delay))
 
     def _schedule_hybrid_refresh(self, delay: float = 0.4) -> None:
@@ -1514,6 +1655,7 @@ class Recorder:
                 step.description = f"Долгое нажатие: {describe_element(element)}"
             else:
                 step.description = f"Тап: {describe_element(element)}"
+            self._maybe_compact_scan_chain()
         self._apply_pending_event_result(step)
 
     @staticmethod
@@ -1805,6 +1947,7 @@ class Recorder:
                 )
                 if from_helper:
                     self._helper_click_steps.append((step, action, moment))
+                self._maybe_compact_scan_chain()
             self._queue.put((step, self._screenshot_delay))
             self._apply_pending_event_result(step)
 
@@ -1884,12 +2027,11 @@ class Recorder:
         return bool(step_container) and step_container == scroll_key
 
     def _handle_scroll_event(self, event: UiEvent, now: float) -> None:
-        if not self._is_touch_dragging(now):
-            # Layout/фокус списка после перехода — не действие пользователя.
-            if self._touch_log_seen:
-                return
-            if now - self._last_key_event_time <= 0.9:
-                return
+        if not self._has_real_scroll_touch(now):
+            # Событие прокрутки от layout/фокуса списка после перехода —
+            # не действие пользователя: без реального касания его не пишем.
+            self._count("scroll_without_touch")
+            return
         self._last_scroll_time = now
         element = event.to_element()
         scroll_key = event.scroll_container or element.resource_id or ""
@@ -1948,6 +2090,12 @@ class Recorder:
             self._last_scroll_step = step
         self._queue.put((step, self._screenshot_delay))
         self._apply_pending_event_result(step)
+
+    def _has_real_scroll_touch(self, now: float) -> bool:
+        """Подтверждено ли событие прокрутки реальным касанием/свайпом."""
+        if self._is_touch_dragging(now):
+            return True
+        return now - self._last_swipe_gesture_time <= 1.5
 
     def _set_event_field(self, element: UiElement, force_new: bool = False) -> None:
         self._enrich_event_element_from_snapshot(element)
@@ -2500,16 +2648,18 @@ class Recorder:
         self,
         previous_entry: tuple[float, UiSnapshot, ScreenContext],
         snapshot: UiSnapshot,
+        force_attach: bool = False,
     ) -> None:
         _, pre_snapshot, pre_context = previous_entry
-        result = describe_ui_change(
+        details = describe_ui_changes(
             pre_snapshot,
             snapshot,
             pre_context,
             self._tracker.context(),
         )
-        if not result:
+        if not details:
             return
+        result = "; ".join(details)
         now = time.monotonic()
         with self._step_lock:
             if self._pending_click_events:
@@ -2520,30 +2670,31 @@ class Recorder:
                 # Изменения содержимого при прокрутке не являются отдельными шагами.
                 return
             action_events = list(self._action_events)
-            if action_events and now - action_events[-1][1] <= 2.0:
+            if action_events and (
+                force_attach or now - action_events[-1][1] <= 2.0
+            ):
                 step_id = action_events[-1][0]
                 target = next(
                     (step for step in self._steps if id(step) == step_id),
                     None,
                 )
+                target = self._result_target_locked(target)
                 if target is not None:
-                    if (
-                        target.action in _RESULT_ACTIONS
-                        and not target.result
-                    ):
-                        target.result = result
+                    if target.action in _RESULT_ACTIONS:
+                        target.result = merge_result_text(target.result, result)
                         return
                     if (target.result or "").strip().lower() == result.lower():
                         return
                 return
-            significant = result.startswith(
-                (
-                    "открылся экран",
-                    "открылся фрагмент",
-                    "открылась активность",
-                    "открылся диалог",
-                    "появилось сообщение",
-                )
+            significant_prefixes = (
+                "открылся экран",
+                "открылся фрагмент",
+                "открылась активность",
+                "открылся диалог",
+                "появилось сообщение",
+            )
+            significant = any(
+                detail.startswith(significant_prefixes) for detail in details
             )
             if not significant:
                 return
@@ -2558,10 +2709,21 @@ class Recorder:
             if last is not None and (last.result or "").strip().lower() == result.lower():
                 return
         context = self._tracker.context()
+        transition_only = all(
+            detail.startswith(
+                (
+                    "открылся экран",
+                    "открылся фрагмент",
+                    "открылась активность",
+                )
+            )
+            for detail in details
+        )
         step = Step(
             action="ui_change",
             description=description,
             timestamp=now_local(),
+            raw_only=transition_only,
             screen_title=context.title,
             activity=context.activity,
             fragment=context.fragment,
@@ -2937,6 +3099,8 @@ class Recorder:
     ) -> None:
         if self._stop_event.is_set():
             return
+        with self._step_lock:
+            step = self._result_target_locked(step) or step
         if (
             step.action == "swipe"
             and step.element is not None
@@ -2973,9 +3137,9 @@ class Recorder:
         result = describe_ui_change(
             pre_snapshot, post_snapshot, pre_context, post_context
         )
-        if result and not step.result:
+        if result:
             with self._step_lock:
-                step.result = result
+                step.result = merge_result_text(step.result, result)
 
     def _read_loop(self) -> None:
         try:

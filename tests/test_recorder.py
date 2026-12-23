@@ -65,6 +65,20 @@ def two_tap_lines() -> list[str]:
     return lines
 
 
+def swipe_lines() -> list[str]:
+    return [
+        ev("EV_ABS", "ABS_MT_TRACKING_ID", 0, 1.0),
+        ev("EV_ABS", "ABS_MT_POSITION_X", 0x2000, 1.0),
+        ev("EV_ABS", "ABS_MT_POSITION_Y", 0x7000, 1.0),
+        ev("EV_SYN", "SYN_REPORT", 0, 1.0),
+        ev("EV_ABS", "ABS_MT_POSITION_X", 0x2000, 1.05),
+        ev("EV_ABS", "ABS_MT_POSITION_Y", 0x3000, 1.05),
+        ev("EV_SYN", "SYN_REPORT", 0, 1.05),
+        ev("EV_ABS", "ABS_MT_TRACKING_ID", -1, 1.1),
+        ev("EV_SYN", "SYN_REPORT", 0, 1.1),
+    ]
+
+
 class BlockingStream:
     def __init__(self, lines: list[str], release: threading.Event) -> None:
         self._lines = lines
@@ -160,6 +174,12 @@ TWO_BUTTONS_XML = hierarchy_xml(
     '<node index="2" text="Вторая" resource-id="com.example.app:id/second" '
     'class="android.widget.Button" package="com.example.app" clickable="true" '
     'focusable="true" bounds="[600,1000][1000,1400]" />'
+)
+
+SCROLL_LIST_XML = hierarchy_xml(
+    '<node index="1" text="Elements List" resource-id="com.example.app:id/list" '
+    'class="androidx.recyclerview.widget.RecyclerView" package="com.example.app" '
+    'scrollable="true" bounds="[0,0][1080,2400]" />'
 )
 
 
@@ -1812,7 +1832,8 @@ class RecorderTests(unittest.TestCase):
                         lambda: any(
                             step.action == "ui_change"
                             and step.description
-                            == "Открылся диалог «Ошибка»"
+                            == "Открылся диалог «Ошибка»; "
+                            "появилось сообщение «Неверный пароль»"
                             for step in recorder.snapshot_steps()
                         )
                     )
@@ -2268,7 +2289,7 @@ class RecorderTests(unittest.TestCase):
             scroll_container="com.example.app:id/list",
         )
         with tempfile.TemporaryDirectory(prefix="ath_rec_") as tmp:
-            adb = HelperUiFakeAdb(BUTTON_XML, lines=[])
+            adb = HelperUiFakeAdb(SCROLL_LIST_XML, lines=swipe_lines())
             recorder = Recorder(
                 adb,
                 "emulator-5554",
@@ -2280,9 +2301,10 @@ class RecorderTests(unittest.TestCase):
             )
             try:
                 recorder.start()
+                self.assertTrue(wait_until(lambda: recorder.step_count() == 1))
                 adb.helper.on_event(click_event)
                 adb.helper.on_event(scroll_event)
-                time.sleep(1.0)
+                time.sleep(0.2)
                 adb.helper.on_event(scroll_event)
                 adb.helper.on_event(click_event)
                 self.assertTrue(wait_until(lambda: recorder.step_count() >= 2))
@@ -2318,7 +2340,7 @@ class RecorderTests(unittest.TestCase):
             scroll_container="com.example.app:id/new_list",
         )
         with tempfile.TemporaryDirectory(prefix="ath_rec_") as tmp:
-            adb = HelperUiFakeAdb(BUTTON_XML, lines=[])
+            adb = HelperUiFakeAdb(SCROLL_LIST_XML, lines=swipe_lines())
             recorder = Recorder(
                 adb,
                 "emulator-5554",
@@ -2330,9 +2352,17 @@ class RecorderTests(unittest.TestCase):
             )
             try:
                 recorder.start()
+                self.assertTrue(wait_until(lambda: recorder.step_count() == 1))
                 adb.helper.on_event(click_event)
                 adb.helper.on_event(scroll_event)
-                self.assertTrue(wait_until(lambda: recorder.step_count() >= 2))
+                self.assertTrue(
+                    wait_until(
+                        lambda: any(
+                            step.action == "tap"
+                            for step in recorder.snapshot_steps()
+                        )
+                    )
+                )
                 actions = [step.action for step in recorder.snapshot_steps()]
                 self.assertIn("tap", actions)
                 self.assertIn("swipe", actions)
@@ -2350,7 +2380,7 @@ class RecorderTests(unittest.TestCase):
             scroll_container="com.example.app:id/list",
         )
         with tempfile.TemporaryDirectory(prefix="ath_rec_") as tmp:
-            adb = HelperUiFakeAdb(BUTTON_XML, lines=[])
+            adb = HelperUiFakeAdb(SCROLL_LIST_XML, lines=swipe_lines())
             recorder = Recorder(
                 adb,
                 "emulator-5554",
@@ -2362,7 +2392,6 @@ class RecorderTests(unittest.TestCase):
             )
             try:
                 recorder.start()
-                adb.helper.on_event(scroll_event)
                 self.assertTrue(wait_until(lambda: recorder.step_count() == 1))
                 with recorder._step_lock:
                     recorder._steps.append(
@@ -2684,6 +2713,291 @@ class RecorderTests(unittest.TestCase):
                 step = Step("tap", "Тап")
                 recorder._apply_pending_event_result(step)
                 self.assertEqual(step.result, "появилось сообщение «Неверный пароль»")
+            finally:
+                recorder.close()
+
+    def test_repeated_key_without_ui_change_is_not_duplicated(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="ath_rec_") as tmp:
+            adb = UiFakeAdb(screen_xml("Вход"), lines=[])
+            recorder = Recorder(
+                adb,
+                "emulator-5554",
+                DISPLAY,
+                TOUCH,
+                screenshot_delay=0.01,
+                temp_root=tmp,
+                package="com.example.app",
+                ui_poll_interval=0.02,
+            )
+            try:
+                recorder.start()
+                recorder._append_gesture(
+                    Gesture(
+                        "key",
+                        "Нажата кнопка: Enter",
+                        event_time=1.0,
+                    )
+                )
+                recorder._append_gesture(
+                    Gesture(
+                        "key",
+                        "Нажата кнопка: Enter",
+                        event_time=1.5,
+                    )
+                )
+                steps = recorder.snapshot_steps()
+                self.assertEqual(len(steps), 2)
+                self.assertEqual(
+                    len([step for step in steps if not step.raw_only]), 1
+                )
+                self.assertTrue(steps[1].raw_only)
+                self.assertEqual(recorder.diagnostics["duplicate_key_steps"], 1)
+                adb.ui_xml = screen_xml("Главная")
+                self.assertTrue(
+                    wait_until(
+                        lambda: any(
+                            not step.raw_only
+                            and "открылся экран «Главная»"
+                            in step.result
+                            for step in recorder.snapshot_steps()
+                        )
+                    )
+                )
+            finally:
+                recorder.close()
+
+    def test_standalone_screen_transition_is_raw_only(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="ath_rec_") as tmp:
+            adb = UiFakeAdb(screen_xml("Вход"), lines=[])
+            recorder = Recorder(
+                adb,
+                "emulator-5554",
+                DISPLAY,
+                TOUCH,
+                screenshot_delay=0.01,
+                temp_root=tmp,
+                package="com.example.app",
+                ui_poll_interval=0.02,
+            )
+            try:
+                recorder.start()
+                adb.ui_xml = screen_xml("Главная")
+                self.assertTrue(
+                    wait_until(
+                        lambda: any(
+                            step.action == "ui_change"
+                            and step.description.startswith("Открылся экран")
+                            for step in recorder.snapshot_steps()
+                        )
+                    )
+                )
+                transitions = [
+                    step
+                    for step in recorder.snapshot_steps()
+                    if step.action == "ui_change"
+                    and step.description.startswith("Открылся экран")
+                ]
+                self.assertTrue(transitions)
+                self.assertTrue(all(step.raw_only for step in transitions))
+            finally:
+                recorder.close()
+
+    def test_error_message_is_appended_to_existing_step_result(self) -> None:
+        error_xml = hierarchy_xml(
+            '<node text="Не удалось выполнить задачу" resource-id="" '
+            'class="android.widget.TextView" package="com.example.app" '
+            'bounds="[60,1800][1020,1900]" />'
+        )
+        with tempfile.TemporaryDirectory(prefix="ath_rec_") as tmp:
+            adb = UiFakeAdb(screen_xml("Вход"), lines=[])
+            recorder = Recorder(
+                adb,
+                "emulator-5554",
+                DISPLAY,
+                TOUCH,
+                screenshot_delay=0.01,
+                temp_root=tmp,
+                package="com.example.app",
+                ui_poll_interval=0.02,
+            )
+            try:
+                recorder.start()
+                step = Step(
+                    "tap",
+                    "Тап",
+                    result="открылся фрагмент «ReceiptRecountSkuFragment»",
+                )
+                with recorder._step_lock:
+                    recorder._steps.append(step)
+                    recorder._action_events.append(
+                        (id(step), time.monotonic())
+                    )
+                adb.ui_xml = error_xml
+                self.assertTrue(
+                    wait_until(
+                        lambda: "Не удалось выполнить задачу"
+                        in recorder.snapshot_steps()[0].result
+                    )
+                )
+                result = recorder.snapshot_steps()[0].result
+                self.assertIn(
+                    "открылся фрагмент «ReceiptRecountSkuFragment»", result
+                )
+                self.assertIn(
+                    "появилось сообщение «Не удалось выполнить задачу»",
+                    result,
+                )
+            finally:
+                recorder.close()
+
+    def test_stop_attaches_final_error_after_existing_result(self) -> None:
+        error_xml = hierarchy_xml(
+            '<node text="Не удалось выполнить задачу" resource-id="" '
+            'class="android.widget.TextView" package="com.example.app" '
+            'bounds="[60,1800][1020,1900]" />'
+        )
+        with tempfile.TemporaryDirectory(prefix="ath_rec_") as tmp:
+            adb = UiFakeAdb(screen_xml("Вход"), lines=[])
+            recorder = Recorder(
+                adb,
+                "emulator-5554",
+                DISPLAY,
+                TOUCH,
+                screenshot_delay=0.01,
+                temp_root=tmp,
+                package="com.example.app",
+                ui_poll_interval=5.0,
+            )
+            try:
+                recorder.start()
+                step = Step(
+                    "tap",
+                    "Тап",
+                    result="открылся фрагмент «ReceiptRecountSkuFragment»",
+                )
+                with recorder._step_lock:
+                    recorder._steps.append(step)
+                    recorder._action_events.append(
+                        (id(step), time.monotonic() - 5.0)
+                    )
+                adb.ui_xml = error_xml
+                recorder.stop()
+                steps = recorder.snapshot_steps()
+                self.assertEqual(len(steps), 1)
+                self.assertIn(
+                    "появилось сообщение «Не удалось выполнить задачу»",
+                    steps[0].result,
+                )
+            finally:
+                recorder.close()
+
+    def test_helper_scroll_without_real_touch_is_ignored(self) -> None:
+        scroll_event = UiEvent(
+            event_type=TYPE_VIEW_SCROLLED,
+            package="com.example.app",
+            class_name="androidx.recyclerview.widget.RecyclerView",
+            resource_id="com.example.app:id/list",
+            bounds=(0, 200, 500, 1200),
+            scrollable=True,
+            scroll_container="com.example.app:id/list",
+        )
+        with tempfile.TemporaryDirectory(prefix="ath_rec_") as tmp:
+            adb = HelperUiFakeAdb(BUTTON_XML, lines=[])
+            recorder = Recorder(
+                adb,
+                "emulator-5554",
+                DISPLAY,
+                TOUCH,
+                screenshot_delay=0.01,
+                temp_root=tmp,
+                package="com.example.app",
+            )
+            try:
+                recorder.start()
+                adb.helper.on_event(scroll_event)
+                self.assertTrue(
+                    wait_until(
+                        lambda: recorder.diagnostics["scroll_without_touch"]
+                        == 1
+                    )
+                )
+                self.assertEqual(recorder.snapshot_steps(), [])
+            finally:
+                recorder.close()
+
+    def test_recorder_compacts_completed_scan_chain(self) -> None:
+        shade = "Панель уведомлений Axelot Barcode Emulator Введите ШК"
+        chain = [
+            Step(
+                "swipe",
+                "Свайп: Status Bar Background",
+                result=f"открылся экран «{shade}»",
+                screen_title="0 /",
+                fragment="StepSkuFragment",
+            ),
+            Step(
+                "tap",
+                "Тап: кнопка «Введите ШК»",
+                element=UiElement(text="Введите ШК"),
+                screen_title=shade,
+            ),
+            Step(
+                "tap",
+                "Тап: кнопка «Вставить»",
+                element=UiElement(text="Вставить"),
+                screen_title=shade,
+            ),
+            Step(
+                "input",
+                "Ввод текста в поле «Введите ШК»",
+                element=UiElement(
+                    hint="Введите ШК",
+                    class_name="android.widget.EditText",
+                    editable=True,
+                ),
+                input_text="0155522288855500217300019935001",
+                screen_title=shade,
+            ),
+            Step(
+                "tap",
+                "Тап: кнопка «Отправить»",
+                element=UiElement(text="Отправить"),
+                screen_title=shade,
+            ),
+        ]
+        with tempfile.TemporaryDirectory(prefix="ath_rec_") as tmp:
+            adb = FakeAdb(lines=[])
+            recorder = Recorder(
+                adb,
+                "emulator-5554",
+                DISPLAY,
+                TOUCH,
+                screenshot_delay=0.01,
+                temp_root=tmp,
+                package="com.example.app",
+                ui_enabled=False,
+            )
+            try:
+                recorder.start()
+                with recorder._step_lock:
+                    recorder._steps.extend(chain)
+                    recorder._action_events.append(
+                        (id(chain[-1]), time.monotonic())
+                    )
+                recorder._maybe_compact_scan_chain()
+                steps = recorder.snapshot_steps()
+                self.assertEqual(steps[-1].action, "scan")
+                self.assertEqual(
+                    humanize_step(steps[-1]),
+                    "Отсканировать «0155522288855500217300019935001»",
+                )
+                self.assertEqual(
+                    recorder.diagnostics["scan_chains_compacted"], 1
+                )
+                self.assertEqual(
+                    [step.action for step in steps[:-1]],
+                    ["swipe", "tap", "tap", "input", "tap"],
+                )
             finally:
                 recorder.close()
 

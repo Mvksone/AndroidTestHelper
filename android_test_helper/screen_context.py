@@ -281,7 +281,11 @@ def _normalized_labels(snapshot: UiSnapshot | None) -> set[str]:
     return labels
 
 
-def detect_new_message(pre: UiSnapshot | None, post: UiSnapshot | None) -> str:
+def detect_new_message(
+    pre: UiSnapshot | None,
+    post: UiSnapshot | None,
+    exclude: str = "",
+) -> str:
     """Найти новое сообщение/заголовок диалога, появившееся после действия."""
     if post is None:
         return ""
@@ -333,6 +337,8 @@ def detect_new_message(pre: UiSnapshot | None, post: UiSnapshot | None) -> str:
     for element in post.elements:
         label = " ".join((element.label or "").split())
         if not label or label in previous or element.is_editable:
+            continue
+        if exclude and label == exclude:
             continue
         resource_lower = (element.resource_id or "").lower()
         class_lower = (element.class_name or "").lower()
@@ -541,24 +547,68 @@ def describe_ui_change(
     post_context: ScreenContext,
 ) -> str:
     """Кратко описать, что изменилось на экране после действия."""
+    changes = describe_ui_changes(
+        pre_snapshot, post_snapshot, pre_context, post_context
+    )
+    return changes[0] if changes else ""
+
+
+def describe_ui_changes(
+    pre_snapshot: UiSnapshot | None,
+    post_snapshot: UiSnapshot | None,
+    pre_context: ScreenContext,
+    post_context: ScreenContext,
+) -> list[str]:
+    """Перечислить все заметные изменения экрана после действия."""
     if post_snapshot is None:
-        return ""
+        return []
+    changes: list[str] = []
     dialog = detect_new_dialog(pre_snapshot, post_snapshot)
     if dialog:
-        return f"открылся диалог «{dialog}»"
-    if post_context.title and post_context.title != pre_context.title:
-        return f"открылся экран «{post_context.title}»"
-    if post_context.fragment and post_context.fragment != pre_context.fragment:
-        return f"открылся фрагмент «{fragment_short(post_context.fragment)}»"
-    if post_context.activity and post_context.activity != pre_context.activity:
-        return f"открылась активность «{activity_short(post_context.activity)}»"
-    form_change = detect_form_change(pre_snapshot, post_snapshot)
-    if form_change:
-        return form_change
-    message = detect_new_message(pre_snapshot, post_snapshot)
+        changes.append(f"открылся диалог «{dialog}»")
+    else:
+        if post_context.title and post_context.title != pre_context.title:
+            changes.append(f"открылся экран «{post_context.title}»")
+        if (
+            post_context.fragment
+            and post_context.fragment != pre_context.fragment
+        ):
+            changes.append(
+                f"открылся фрагмент «{fragment_short(post_context.fragment)}»"
+            )
+        if (
+            post_context.activity
+            and post_context.activity != pre_context.activity
+        ):
+            changes.append(
+                f"открылась активность «{activity_short(post_context.activity)}»"
+            )
+        form_change = detect_form_change(pre_snapshot, post_snapshot)
+        if form_change:
+            changes.append(form_change)
+    message = detect_new_message(pre_snapshot, post_snapshot, exclude=dialog)
     if message:
-        return f"появилось сообщение «{message}»"
-    return ""
+        changes.append(f"появилось сообщение «{message}»")
+    return changes
+
+
+def merge_result_text(existing: str, addition: str) -> str:
+    """Дописать новый результат шага, не повторяя уже записанные детали."""
+    first = (existing or "").strip()
+    second = (addition or "").strip()
+    if not first:
+        return second
+    if not second:
+        return first
+    parts = [part.strip() for part in first.split("; ") if part.strip()]
+    seen = {part.lower() for part in parts}
+    for detail in second.split("; "):
+        detail = detail.strip()
+        if not detail or detail.lower() in seen:
+            continue
+        parts.append(detail)
+        seen.add(detail.lower())
+    return "; ".join(parts)
 
 
 class ScreenTracker:

@@ -97,7 +97,7 @@ PowerShell 5.1 без BOM читает русский текст как ANSI.
 
 ```powershell
 $env:GITHUB_TOKEN = '<токен с правом contents: write>'
-python installer\publish_release.py --release-dir installer\release\0.1.2
+python installer\publish_release.py --release-dir installer\release\0.1.3
 ```
 
 Для проверки без обращения к GitHub используйте `--dry-run`. Токен можно
@@ -113,10 +113,10 @@ python installer\publish_release.py --release-dir installer\release\0.1.2
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File installer\verify_release.ps1 `
-  -ManifestPath installer\release\0.1.2\update.json `
-  -SignaturePath installer\release\0.1.2\update.json.sig `
+  -ManifestPath installer\release\0.1.3\update.json `
+  -SignaturePath installer\release\0.1.3\update.json.sig `
   -PublicKeyPath installer\update-key.public.xml `
-  -InstallerPath installer\release\0.1.2\AndroidTestHelper-Setup-0.1.2.exe
+  -InstallerPath installer\release\0.1.3\AndroidTestHelper-Setup-0.1.3.exe
 ```
 
 ## Манифест и подпись
