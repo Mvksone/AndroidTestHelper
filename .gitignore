@@ -13,6 +13,13 @@ tmp/
 bugreport_*/
 *.log
 
+# Ключи подписи обновлений и локальные артефакты сборки установщика
+.secrets/
+.acl-reports/
+installer/build/
+installer/release/
+dist/
+
 # Сборка отдельного APK-помощника
 android_helper/.gradle/
 android_helper/build/

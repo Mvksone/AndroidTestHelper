@@ -15,6 +15,7 @@ from unittest.mock import patch
 from urllib.parse import unquote, urlparse
 from urllib.request import url2pathname
 
+from android_test_helper import __version__ as APP_VERSION
 from android_test_helper.config import AppConfig, save_config
 from android_test_helper.gui import AndroidTestHelperApp
 from android_test_helper.models import (
@@ -25,6 +26,7 @@ from android_test_helper.models import (
     GitInfo,
     TouchConfig,
 )
+from android_test_helper.updater import UpdateResult
 
 PNG = base64.b64decode(
     "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4"
@@ -732,6 +734,218 @@ class GuiWorkflowTests(unittest.TestCase):
                     self.assertIn("установлен и включён", app.message_label.cget("text"))
                     self.assertEqual(str(app.helper_install_button["state"]), "normal")
                     self.assertEqual(errors, [])
+                finally:
+                    if not app._closed:
+                        app._on_close()
+        try:
+            root.destroy()
+        except tk.TclError:
+            pass
+
+    def test_update_button(self) -> None:
+        try:
+            root = tk.Tk()
+        except tk.TclError as exc:
+            self.skipTest(f"Нет графического окружения для Tk: {exc}")
+        root.withdraw()
+        with tempfile.TemporaryDirectory(prefix="ath_gui_update_") as tmp:
+            tmp_path = Path(tmp)
+            fake_adb = tmp_path / ("adb.exe" if os.name == "nt" else "adb")
+            fake_adb.write_bytes(b"fake")
+            config_path = tmp_path / "settings.json"
+            save_config(
+                AppConfig(
+                    adb_path=str(fake_adb),
+                    device_serial="emulator-5554",
+                    package_name="com.example.app",
+                    project_path=str(tmp_path / "tested-repo"),
+                ),
+                config_path,
+            )
+            client = FakeClient()
+            repo_path = str(tmp_path / "app")
+            update_results = [
+                UpdateResult(
+                    repo_path=repo_path,
+                    status="up_to_date",
+                    branch="main",
+                    upstream="origin/main",
+                    old_commit=COMMIT,
+                    new_commit=COMMIT,
+                ),
+                UpdateResult(
+                    repo_path=repo_path,
+                    status="updated",
+                    branch="main",
+                    upstream="origin/main",
+                    old_commit=COMMIT,
+                    new_commit="1234567890abcdef1234567890abcdef12345678",
+                    commits=("1234567 update",),
+                ),
+            ]
+            update_calls: list[None] = []
+            restarts: list[str] = []
+            infos: list[str] = []
+            warnings: list[str] = []
+            errors: list[str] = []
+
+            def fake_update() -> UpdateResult:
+                update_calls.append(None)
+                return update_results.pop(0)
+
+            def fake_restart(path: str) -> None:
+                restarts.append(path)
+
+            def record_error(title, message, **kwargs):
+                errors.append(f"{title}: {message}")
+
+            def record_warning(title, message, **kwargs):
+                warnings.append(f"{title}: {message}")
+
+            def record_info(title, message, **kwargs):
+                infos.append(f"{title}: {message}")
+
+            with (
+                patch("android_test_helper.gui.messagebox.askyesno", return_value=True),
+                patch("android_test_helper.gui.messagebox.showerror", side_effect=record_error),
+                patch("android_test_helper.gui.messagebox.showwarning", side_effect=record_warning),
+                patch("android_test_helper.gui.messagebox.showinfo", side_effect=record_info),
+            ):
+                app = AndroidTestHelperApp(
+                    root,
+                    config_path=config_path,
+                    auto_refresh=False,
+                    client_factory=lambda path: client,
+                    git_reader=fake_git,
+                    adb_finder=lambda: str(fake_adb),
+                    update_runner=fake_update,
+                    restart_runner=fake_restart,
+                )
+                try:
+                    self.assertEqual(
+                        app.update_button.cget("text"),
+                        f"↻ Обновить приложение (версия {APP_VERSION})",
+                    )
+
+                    app._recording = True
+                    app._on_update_clicked()
+                    self.assertEqual(update_calls, [])
+                    self.assertTrue(warnings and "Остановите запись" in warnings[-1])
+                    app._recording = False
+
+                    app._on_update_clicked()
+                    self.assertTrue(
+                        pump(
+                            root,
+                            lambda: len(update_calls) == 1 and not app._busy,
+                        ),
+                        f"message={app.message_label.cget('text')} errors={errors}",
+                    )
+                    self.assertIn("последняя версия", app.message_label.cget("text"))
+                    self.assertIn("последняя версия", infos[-1])
+                    self.assertEqual(restarts, [])
+                    self.assertEqual(str(app.update_button["state"]), "normal")
+
+                    with patch.object(app, "_on_close") as close:
+                        app._on_update_clicked()
+                        self.assertTrue(
+                            pump(root, lambda: len(restarts) == 1),
+                            f"message={app.message_label.cget('text')} errors={errors}",
+                        )
+                        close.assert_called_once()
+                    self.assertEqual(restarts, [repo_path])
+                    self.assertIn("Обновление установлено", app.message_label.cget("text"))
+                    self.assertIn("1234567", app.message_label.cget("text"))
+                    self.assertEqual(errors, [])
+                finally:
+                    if not app._closed:
+                        app._on_close()
+        try:
+            root.destroy()
+        except tk.TclError:
+            pass
+
+    def test_installed_update_available_flow(self) -> None:
+        try:
+            root = tk.Tk()
+        except tk.TclError as exc:
+            self.skipTest(f"Нет графического окружения для Tk: {exc}")
+        root.withdraw()
+        with tempfile.TemporaryDirectory(prefix="ath_gui_release_") as tmp:
+            tmp_path = Path(tmp)
+            fake_adb = tmp_path / ("adb.exe" if os.name == "nt" else "adb")
+            fake_adb.write_bytes(b"fake")
+            config_path = tmp_path / "settings.json"
+            config_path.write_text("{}", encoding="utf-8")
+            client = FakeClient()
+            repo_path = str(tmp_path / "installed-app")
+            update_calls: list[None] = []
+            apply_calls: list[str] = []
+            restarts: list[str] = []
+            infos: list[str] = []
+            errors: list[str] = []
+
+            def fake_update() -> UpdateResult:
+                update_calls.append(None)
+                return UpdateResult(
+                    repo_path=repo_path,
+                    status="available",
+                    upstream="v0.2.0",
+                    mode="release",
+                    old_version=APP_VERSION,
+                    new_version="0.2.0",
+                    release_notes="Изменения в обновлении",
+                )
+
+            def fake_apply(path: str) -> None:
+                apply_calls.append(path)
+
+            def record_error(title, message, **kwargs):
+                errors.append(f"{title}: {message}")
+
+            def record_info(title, message, **kwargs):
+                infos.append(f"{title}: {message}")
+
+            with (
+                patch("android_test_helper.gui.messagebox.askyesno", return_value=True),
+                patch(
+                    "android_test_helper.gui.messagebox.showerror",
+                    side_effect=record_error,
+                ),
+                patch(
+                    "android_test_helper.gui.messagebox.showinfo",
+                    side_effect=record_info,
+                ),
+            ):
+                app = AndroidTestHelperApp(
+                    root,
+                    config_path=config_path,
+                    auto_refresh=False,
+                    client_factory=lambda path: client,
+                    adb_finder=lambda: str(fake_adb),
+                    update_runner=fake_update,
+                    restart_runner=lambda path: restarts.append(path),
+                    apply_runner=fake_apply,
+                )
+                try:
+                    with patch.object(app, "_on_close") as close:
+                        app._on_update_clicked()
+                        self.assertTrue(
+                            pump(
+                                root,
+                                lambda: len(apply_calls) == 1 and close.called,
+                            ),
+                            f"message={app.message_label.cget('text')} errors={errors}",
+                        )
+                        self.assertEqual(update_calls, [None])
+                        self.assertEqual(apply_calls, [repo_path])
+                        self.assertEqual(restarts, [])
+                        self.assertEqual(errors, [])
+                        self.assertIn(
+                            "Запуск установки обновления",
+                            app.message_label.cget("text"),
+                        )
+                        close.assert_called_once()
                 finally:
                     if not app._closed:
                         app._on_close()

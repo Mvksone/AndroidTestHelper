@@ -11,6 +11,7 @@ from pathlib import Path
 from tkinter import filedialog, messagebox, ttk
 import tkinter as tk
 
+from . import __version__
 from .adb_client import AdbClient
 from .config import AppConfig, find_adb, load_config, resolve_adb, save_config
 from .helper_client import find_helper_apk
@@ -27,6 +28,12 @@ from .report import (
 )
 from .report_preview import ReportPreviewDialog
 from .screen_context import step_group_label
+from .updater import (
+    UpdateResult,
+    install_installed_update,
+    restart_application,
+    update_application,
+)
 from .utils import (
     default_export_parent,
     format_elapsed,
@@ -62,12 +69,18 @@ class AndroidTestHelperApp:
         client_factory=AdbClient,
         git_reader=get_git_info,
         adb_finder=find_adb,
+        update_runner=update_application,
+        restart_runner=restart_application,
+        apply_runner=install_installed_update,
     ) -> None:
         self.root = root
         self._config_path = config_path
         self._client_factory = client_factory
         self._git_reader = git_reader
         self._adb_finder = adb_finder
+        self._update_runner = update_runner
+        self._restart_runner = restart_runner
+        self._apply_update_runner = apply_runner
         self.config: AppConfig = load_config(config_path)
 
         self._closed = False
@@ -195,6 +208,20 @@ class AndroidTestHelperApp:
             foreground=[("disabled", "#94A3B8"), ("!disabled", TEXT)],
         )
         style.configure(
+            "Header.TButton",
+            background="#2563EB",
+            foreground="#FFFFFF",
+            borderwidth=0,
+            focusthickness=0,
+            padding=(14, 7),
+            font=(FONT, 10, "bold"),
+        )
+        style.map(
+            "Header.TButton",
+            background=[("disabled", "#334155"), ("pressed", "#1E40AF"), ("active", "#1D4ED8")],
+            foreground=[("disabled", "#94A3B8"), ("!disabled", "#FFFFFF")],
+        )
+        style.configure(
             "Success.TButton",
             background=SUCCESS,
             foreground="#FFFFFF",
@@ -282,13 +309,22 @@ class AndroidTestHelperApp:
             fg="#CBD5E1",
             font=(FONT, 10),
         ).pack(anchor="w", padx=24, pady=(1, 12))
+        header_actions = tk.Frame(header, bg=HEADER_BG)
+        header_actions.place(relx=1.0, rely=0.5, anchor="e", x=-24)
+        self.update_button = ttk.Button(
+            header_actions,
+            text=f"↻ Обновить приложение (версия {__version__})",
+            style="Header.TButton",
+            command=self._on_update_clicked,
+        )
+        self.update_button.pack(anchor="e")
         tk.Label(
-            header,
+            header_actions,
             text="adb  •  getevent  •  uiautomator  •  git",
             bg=HEADER_BG,
             fg="#93C5FD",
             font=(FONT, 10, "bold"),
-        ).place(relx=1.0, rely=0.5, anchor="e", x=-24)
+        ).pack(anchor="e", pady=(5, 0))
 
         body = tk.Frame(self.root, bg=BG)
         body.pack(fill="both", expand=True, padx=18, pady=14)
@@ -2212,6 +2248,164 @@ class AndroidTestHelperApp:
         except tk.TclError:
             pass
 
+    # ------------------------------------------------------------------ обновление приложения
+    def _on_update_clicked(self) -> None:
+        if self._closed or self._busy:
+            return
+        if self._recording:
+            messagebox.showwarning(
+                "Идёт запись",
+                "Остановите запись и повторите обновление. "
+                "Текущая запись при этом не будет потеряна.",
+                parent=self.root,
+            )
+            return
+        if not messagebox.askyesno(
+            "Обновление приложения",
+            "Проверить обновления Android Test Helper?\n\n"
+            "Обновляется сама программа, а не тестируемое приложение из поля "
+            "«Проект (git)». Git-копия обновляется из своей ветки, установленная "
+            "версия — из подписанного релиза GitHub с проверкой SHA-256 и RSA-PSS.\n\n"
+            "Если обновление будет найдено, приложение предложит его установить "
+            "и перезапустится. Несохранённые шаги и поля баг-репорта при этом "
+            "будут потеряны.",
+            parent=self.root,
+        ):
+            return
+        self._busy = True
+        self._busy_text = "… Проверка обновлений"
+        self._update_controls()
+        self._update_status()
+        self._run_bg(self._update_runner, self._on_update_done, self._on_update_failed)
+
+    def _finish_update(self) -> None:
+        self._busy = False
+        self._busy_text = ""
+        self._update_controls()
+        self._update_status()
+
+    def _on_update_done(self, result: UpdateResult) -> None:
+        if self._closed:
+            return
+        self._finish_update()
+        if result.updated:
+            if result.new_version and result.old_version != result.new_version:
+                change = (
+                    f"версия {result.old_version or '—'} → {result.new_version}"
+                )
+            else:
+                change = (
+                    f"коммит {result.old_short or '—'} → "
+                    f"{result.new_short or '—'}"
+                )
+            self._set_message(
+                f"Обновление установлено: {change}. Перезапуск приложения…",
+                "success",
+            )
+            self._restart_after_update(result)
+            return
+        if result.available:
+            self._offer_installed_update(result)
+            return
+        version = result.new_version or result.new_short or "—"
+        self._set_message(
+            f"Обновлений нет: установлена последняя версия ({version}).",
+            "success",
+        )
+        details = [f"Установлена последняя версия ({version})."]
+        if result.mode == "git" and result.branch:
+            details.append(
+                f"Ветка: {result.branch}, отслеживается {result.upstream}."
+            )
+        elif result.mode == "github" and result.upstream:
+            details.append(f"Последний тег: {result.upstream}.")
+        messagebox.showinfo(
+            "Обновление приложения",
+            "\n".join(details),
+            parent=self.root,
+        )
+
+    def _offer_installed_update(self, result: UpdateResult) -> None:
+        if self._recording:
+            self._set_message(
+                "Доступно обновление, но идёт запись. Остановите запись и повторите.",
+                "warning",
+            )
+            messagebox.showwarning(
+                "Идёт запись",
+                "Остановите запись, чтобы установить обновление.",
+                parent=self.root,
+            )
+            return
+        version = result.new_version or "—"
+        notes = (result.release_notes or "").strip()
+        if len(notes) > 1500:
+            notes = notes[:1500].rstrip() + "…"
+        details = [
+            f"Доступно обновление {version} "
+            f"(установлена версия {result.old_version or __version__})."
+        ]
+        if notes:
+            details.append(notes)
+        details.append(
+            "Установить обновление сейчас? Приложение закроется, установщик "
+            "заменит файлы и снова запустит Android Test Helper."
+        )
+        if not messagebox.askyesno(
+            "Доступно обновление",
+            "\n\n".join(details),
+            parent=self.root,
+        ):
+            self._set_message(
+                f"Доступно обновление {version}. Установка отложена.",
+                "warning",
+            )
+            return
+        try:
+            self._save_config()
+            self._apply_update_runner(result.repo_path)
+        except Exception as exc:
+            message = str(exc) or exc.__class__.__name__
+            self._set_message(f"Не удалось запустить обновление: {message}", "error")
+            messagebox.showerror(
+                "Не удалось запустить обновление",
+                message,
+                parent=self.root,
+            )
+            return
+        self._set_message(
+            f"Запуск установки обновления {version}…",
+            "success",
+        )
+        self.root.after(100, self._on_close)
+
+    def _on_update_failed(self, error: Exception) -> None:
+        if self._closed:
+            return
+        self._finish_update()
+        message = str(error) or error.__class__.__name__
+        self._set_message(f"Не удалось обновить приложение: {message}", "error")
+        messagebox.showerror(
+            "Не удалось обновить приложение",
+            message,
+            parent=self.root,
+        )
+
+    def _restart_after_update(self, result: UpdateResult) -> None:
+        self._save_config()
+        try:
+            self._restart_runner(result.repo_path)
+        except Exception as exc:
+            message = str(exc) or exc.__class__.__name__
+            self._set_message(f"Не удалось перезапустить приложение: {message}", "error")
+            messagebox.showerror(
+                "Не удалось перезапустить приложение",
+                message,
+                parent=self.root,
+            )
+            return
+        self._on_close()
+
     # ------------------------------------------------------------------ статус и управление
     def _set_message(self, text: str, kind: str = "info") -> None:
         colors = {"info": MUTED, "success": SUCCESS, "warning": WARN, "error": DANGER}
@@ -2265,6 +2459,9 @@ class AndroidTestHelperApp:
         )
         self.helper_install_button.configure(
             state="normal" if can_install_helper else "disabled"
+        )
+        self.update_button.configure(
+            state="normal" if (not self._closed and not self._busy) else "disabled"
         )
         self._update_step_action_buttons()
 

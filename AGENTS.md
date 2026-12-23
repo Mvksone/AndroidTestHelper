@@ -11,6 +11,8 @@ Android-эмуляторе и формирует баг-репорт с шага
 - `adb` из Android SDK Platform‑Tools; запись рассчитана на эмулятор.
 - Запуск: `python app.py` или `python -m android_test_helper`.
 - Тесты: `python -m unittest discover -s tests -v`.
+- Установленная версия использует встроенный Python; установщик и обновлятор —
+  C# (.NET Framework 4.7.2, WinForms), собираются Python/PowerShell-скриптами.
 
 ## Архитектура
 
@@ -29,12 +31,24 @@ android_test_helper/
   recorder.py                  фоновая запись, UI-мониторинг, logcat, скриншоты, шаги
   helper_client.py             подключение к APK-помощнику и его JSON-события
   metadata.py                  git и шапка баг-репорта
+  updater.py                   обновление: git fast-forward или установленный C#-обновлятор
   report.py                    Markdown/HTML/TXT/RTF/ZIP, человекочитаемые шаги, группировка
   report_preview.py            форма просмотра отчёта с текстом и скриншотами
   clipboard.py                 копирование текста и скриншотов в буфер (RTF/HTML)
   gui.py                       интерфейс Tkinter (вкладки «Пользовательские шаги» и «Сырые шаги»)
 tests/                         unittest-тесты и поддельные adb/git
 android_helper/                отдельный Android-проект APK-помощника (AccessibilityService)
+installer/                     установщик и подписанное обновление
+  build.py                     сборка payload, переносимого Python и релиза
+  build.ps1                    компиляция C# (csc, .NET Framework 4.7.2)
+  sign_release.ps1             подпись update.json RSA-PSS (SHA-256)
+  verify_release.ps1           проверка подписи и SHA-256 установщика
+  publish_release.py           публикация релиза через GitHub Releases API
+  generate_keys.ps1            генерация ключа (закрытый — вне git)
+  src/AndroidTestHelper.Installer/  WinForms-установщик
+  src/AndroidTestHelper.Updater/    обновлятор и удаление
+  src/Shared/                  общая логика: манифест, RSA-PSS, SHA-256, GitHub API
+  tests/UpdateTests.cs         тесты обновлятора (запускаются build.ps1 -RunTests)
 ```
 
 Поток записи:
@@ -219,23 +233,51 @@ android_helper/                отдельный Android-проект APK-по�
 - Шаги и текст отчёта — на русском, кодировка UTF‑8, переводы строк `\n`.
 - `Step` — датакласс с дефолтами для новых полей (историческая совместимость
   позиционных конструкторов в тестах).
+- **Установленная версия обновляется только через подписанный релиз**: наличие
+  `install.json` и `AndroidTestHelper.Updater.exe` включает этот режим в
+  `updater.py`. Обновлятор запрашивает GitHub Releases API, проверяет
+  RSA-PSS-подпись `update.json` встроенным открытым ключом, затем размер и
+  SHA-256 установщика. Неподписанные архивы, несовпадение тега/версии и
+  понижение версии должны отклоняться. Публикация релиза без всех файлов
+  (`update.json`, `update.json.sig`, установщик) не допускается.
+- **Закрытый ключ подписи не коммитится** (`.secrets/` в `.gitignore`).
+  Открытый ключ `installer/update-key.public.xml` встроен в обновлятор; после
+  его замены установщик и обновлятор нужно пересобрать. Смена ключа для уже
+  установленных версий возможна только обновлением, подписанным старым ключом.
+- **Установщик не должен терять файлы при ошибке**: замена и удаление старых
+  файлов идут через резервные копии и откат, а `install.json` пишется только
+  после успешной замены. Ошибки создания ярлыков/записи в реестр считаются
+  предупреждениями и не отменяют установку файлов. Пользовательские настройки
+  в `%APPDATA%` и созданные отчёты при обновлении и удалении не трогаются.
+- **Протокол Python ↔ обновлятор**: `updater.py` запускает
+  `AndroidTestHelper.Updater.exe --check --report=<json> ...` и читает JSON;
+  `install_installed_update()` запускает `--apply` и закрывает приложение.
+  При изменении полей отчёта меняйте обе стороны и тесты.
 
 ## Тестирование
 
 ```powershell
 python -m unittest discover -s tests -v
+powershell -ExecutionPolicy Bypass -File installer\build.ps1 -RunTests
 ```
 
 Тесты используют поддельные `adb`/`git` без реального устройства. При изменении
 логики записи добавляйте/обновляйте тесты в `tests/test_recorder.py`,
 `tests/test_event_parser.py`, `tests/test_ui_hierarchy.py`,
 `tests/test_ui_events.py`, `tests/test_screen_context.py`, `tests/test_report.py`,
-`tests/test_clipboard.py` и `tests/test_gui_workflow.py`.
+`tests/test_clipboard.py`, `tests/test_updater.py` и `tests/test_gui_workflow.py`.
 Для сквозного GUI-теста нужен доступный Tk (на Windows он есть).
+Тесты C#-обновлятора лежат в `installer/tests/UpdateTests.cs`; `build.ps1`
+компилирует их через `csc` и запускает при `-RunTests`. Полная сборка
+установщика (`python installer\build.py`) также запускает эти тесты.
 
 ## Соглашения по коду
 
 - Не добавляйте сторонние зависимости; только `stdlib` и Tkinter.
+- C#-код — без NuGet-пакетов и сторонних библиотек: только .NET Framework 4.7.2
+  и WinForms. PowerShell-скрипты должны быть UTF-8 с BOM (Windows PowerShell 5.1);
+  `installer/build.py` добавляет BOM при необходимости. Исходники C# компилируются
+  с `/codepage:65001`.
 - Держите чистые функции разбора в `adb_parsing.py`, `ui_hierarchy.py`,
   `screen_context.py` и `report.py` — их легко тестировать без adb.
 - Любые операции с UI/сетью/процессами выполняйте в фоновых потоках;
@@ -249,5 +291,8 @@ python -m unittest discover -s tests -v
 ## Перед коммитом
 
 1. `python -m unittest discover -s tests -v` — все тесты зелёные.
-2. Проверьте, что временные файлы/скриншоты не попали в git (`.gitignore`).
-3. Коммит с осмысленным сообщением; не коммитьте локальные настройки и `exports/`.
+2. При изменении установщика/обновлятора: `python installer\build.py` — сборка,
+   тесты C# и проверка подписи проходят; артефакты `installer\release\` не
+   коммитятся.
+3. Проверьте, что временные файлы/скриншоты не попали в git (`.gitignore`).
+4. Коммит с осмысленным сообщением; не коммитьте локальные настройки и `exports/`.
