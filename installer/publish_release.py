@@ -11,6 +11,7 @@ import argparse
 import hashlib
 import json
 import os
+import ssl
 import sys
 import urllib.error
 import urllib.parse
@@ -31,6 +32,32 @@ class ApiError(PublishError):
     def __init__(self, status: int, message: str) -> None:
         super().__init__(message)
         self.status = status
+
+
+def _create_ssl_context() -> ssl.SSLContext:
+    """Доверять также сертификатам из хранилища Windows.
+
+    На Windows Python может не использовать системные корневые сертификаты,
+    из-за чего обращение к GitHub падает с CERTIFICATE_VERIFY_FAILED.
+    """
+    context = ssl.create_default_context()
+    if sys.platform == "win32" and hasattr(ssl, "enum_certificates"):
+        for store in ("ROOT", "CA"):
+            try:
+                certificates = ssl.enum_certificates(store)
+            except OSError:
+                continue
+            for certificate, encoding, _trust in certificates:
+                if encoding != "x509_asn":
+                    continue
+                try:
+                    context.load_verify_locations(cadata=certificate)
+                except (ssl.SSLError, ValueError):
+                    pass
+    return context
+
+
+_SSL_CONTEXT = _create_ssl_context()
 
 
 def request_json(
@@ -56,7 +83,7 @@ def request_json(
 
 def _open_json(request: urllib.request.Request) -> object:
     try:
-        with urllib.request.urlopen(request, timeout=120) as response:
+        with urllib.request.urlopen(request, timeout=120, context=_SSL_CONTEXT) as response:
             body = response.read()
     except urllib.error.HTTPError as exc:
         detail = exc.read().decode("utf-8", errors="replace")[:2000]
@@ -177,7 +204,7 @@ def delete_asset(asset: dict, token: str) -> None:
         method="DELETE",
     )
     try:
-        with urllib.request.urlopen(request, timeout=120) as response:
+        with urllib.request.urlopen(request, timeout=120, context=_SSL_CONTEXT) as response:
             response.read()
     except urllib.error.HTTPError as exc:
         detail = exc.read().decode("utf-8", errors="replace")[:1000]
